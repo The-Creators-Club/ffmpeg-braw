@@ -1,3 +1,14 @@
+# ffmpeg-braw: FFmpeg with a Blackmagic RAW decoder
+
+This is a fork of FFmpeg that decodes Blackmagic RAW (`.braw`), bitstream
+version 5 included. **The decoder is entirely vibe coded**; it has been
+tested in a live environment on the cameras listed in
+[`BRAW.md`](BRAW.md), and as far as we know it is the only publicly
+available FFmpeg that decodes Blackmagic RAW version 5. Test footage from
+other cameras is very welcome: see [`BRAW.md`](BRAW.md).
+
+Everything below is FFmpeg's own README.
+
 # FFmpeg README
 
 FFmpeg is a collection of libraries and tools to process multimedia content

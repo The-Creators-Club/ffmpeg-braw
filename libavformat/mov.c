@@ -622,7 +622,12 @@ retry:
 
     // Allocates enough space if data_type is an integer or float32 number, otherwise
     // worst-case requirement for output string in case of utf8 coded input
-    num = (data_type >= 21 && data_type <= 23);
+    num = (data_type >= 21 && data_type <= 23) || (data_type >= 65 && data_type <= 78);
+    // not a number whatever its type says (Blackmagic RAW stores a whole 3D LUT
+    // as an "unsigned integer"); it would only show up as a misleading 0
+    if ((data_type == 21 || data_type == 22) && !parse &&
+        str_size != 1 && str_size != 2 && str_size != 3 && str_size != 4 && str_size != 8)
+        return 0;
     str_size_alloc = (num ? 512 : (raw ? str_size : str_size * 2)) + 1;
     str = av_mallocz(str_size_alloc);
     if (!str)
@@ -633,7 +638,8 @@ retry:
     else {
         if (!raw && (data_type == 3 || (data_type == 0 && (langcode < 0x400 || langcode == 0x7fff)))) { // MAC Encoded
             mov_read_mac_string(c, pb, str_size, str, str_size_alloc);
-        } else if (data_type == 21) { // BE signed integer, variable size
+        } else if (data_type == 21 || (data_type >= 65 && data_type <= 67) || data_type == 74) {
+            // BE signed integer: variable size (21), or 8, 16, 32, 64 bits
             int64_t val = 0;
             if (str_size == 1)
                 val = (int8_t)avio_r8(pb);
@@ -651,7 +657,8 @@ retry:
                 av_free(str);
                 return AVERROR_INVALIDDATA;
             }
-        } else if (data_type == 22) { // BE unsigned integer, variable size
+        } else if (data_type == 22 || (data_type >= 75 && data_type <= 78)) {
+            // BE unsigned integer: variable size (22), or 8, 16, 32, 64 bits
             uint64_t val = 0;
             if (str_size == 1)
                 val = avio_r8(pb);
@@ -688,6 +695,10 @@ retry:
                 *radix = '.';
                 memmove(radix + 1, fraction, strlen(fraction) + 1);
             }
+        } else if ((data_type == 70 || data_type == 71) && str_size == 8) {
+            // two BE float32: a point (x,y) or a size (width x height)
+            float a = av_int2float(avio_rb32(pb)), b = av_int2float(avio_rb32(pb));
+            snprintf(str, str_size_alloc, data_type == 70 ? "%g,%g" : "%gx%g", a, b);
         } else if (data_type > 1 && data_type != 4) {
             // data_type can be 0 if not set at all above. data_type 1 means
             // UTF8 and 4 means "UTF8 sort". For any other type (UTF16 or e.g.
@@ -2563,6 +2574,77 @@ static int mov_read_jp2h(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 static int mov_read_dpxe(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 {
     return mov_read_extradata(c, pb, atom, AV_CODEC_ID_R10K);
+}
+
+/* Blackmagic RAW: the sample description's own atoms ('ctrn' selects the
+ * camera's calibration set) go to the decoder as they are. */
+static int mov_read_braw(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+{
+    return mov_read_extradata(c, pb, atom, AV_CODEC_ID_BRAW);
+}
+
+/* Blackmagic RAW keeps what the decoder needs to render a picture (camera
+ * model, gamma, gamut, crop, an embedded 3D LUT) in the movie's metadata.
+ * Append that atom, as a 'meta' box, to the stream's extradata. */
+static int mov_braw_append_meta(MOVContext *c, AVIOContext *pb, AVStream *st)
+{
+    AVCodecParameters *par = st->codecpar;
+    int64_t pos = avio_tell(pb);
+    int size = c->braw_meta_size, old = par->extradata_size, ret;
+
+    ret = av_reallocp(&par->extradata, old + size + 8 + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (ret < 0) {
+        par->extradata_size = 0;
+        return ret;
+    }
+    AV_WB32(par->extradata + old, size + 8);
+    AV_WL32(par->extradata + old + 4, MKTAG('m','e','t','a'));
+    if (avio_seek(pb, c->braw_meta_pos, SEEK_SET) < 0 ||
+        avio_read(pb, par->extradata + old + 8, size) != size)
+        size = -8;
+    par->extradata_size = old + size + 8;
+    memset(par->extradata + par->extradata_size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+    avio_seek(pb, pos, SEEK_SET);
+    return 0;
+}
+
+/* A Blackmagic RAW clip can have a sidecar file beside it, "<clip>.sidecar",
+ * whose settings replace the clip's own (Blackmagic's software writes one
+ * when a clip's raw settings are changed without rewriting the clip).
+ * Append it to the extradata as a 'sdcr' box. */
+static int mov_braw_append_sidecar(AVFormatContext *s, AVStream *st)
+{
+    AVCodecParameters *par = st->codecpar;
+    const char *dot = strrchr(s->url, '.');
+    AVIOContext *sb = NULL;
+    char *url;
+    int old = par->extradata_size, size = 0, ret;
+
+    if (!dot || strpbrk(dot, "/\\:"))
+        return 0;
+    url = av_asprintf("%.*s.sidecar", (int)(dot - s->url), s->url);
+    if (!url)
+        return AVERROR(ENOMEM);
+    ret = s->io_open(s, &sb, url, AVIO_FLAG_READ, NULL);
+    av_free(url);
+    if (ret < 0)
+        return 0;
+
+    ret = av_reallocp(&par->extradata, old + 8 + (1 << 16) + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (ret < 0) {
+        par->extradata_size = 0;
+    } else {
+        size = avio_read(sb, par->extradata + old + 8, 1 << 16);
+        if (size > 0) {
+            AV_WB32(par->extradata + old, size + 8);
+            AV_WL32(par->extradata + old + 4, MKTAG('s','d','c','r'));
+            par->extradata_size = old + size + 8;
+            av_log(s, AV_LOG_VERBOSE, "Using the settings of the clip's sidecar file\n");
+        }
+        memset(par->extradata + par->extradata_size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+    }
+    ff_format_io_close(s, &sb);
+    return ret;
 }
 
 static int mov_read_avid(MOVContext *c, AVIOContext *pb, MOVAtom atom)
@@ -6161,6 +6243,11 @@ fail:
 
 static int mov_read_meta(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 {
+    if (c->trak_index < 0 && !c->braw_meta_size &&
+        atom.size > 8 && atom.size < (1 << 27)) {
+        c->braw_meta_pos  = avio_tell(pb);
+        c->braw_meta_size = atom.size;
+    }
     while (atom.size > 8) {
         uint32_t tag;
         if (avio_feof(pb))
@@ -10723,6 +10810,10 @@ static int mov_read_uncc(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 static const MOVParseTableEntry mov_default_parse_table[] = {
 { MKTAG('A','C','L','R'), mov_read_aclr },
 { MKTAG('A','P','R','G'), mov_read_avid },
+{ MKTAG('b','f','d','n'), mov_read_braw },
+{ MKTAG('b','v','e','r'), mov_read_braw },
+{ MKTAG('c','t','r','n'), mov_read_braw },
+{ MKTAG('v','s','r','c'), mov_read_braw },
 { MKTAG('A','A','L','P'), mov_read_avid },
 { MKTAG('A','R','E','S'), mov_read_ares },
 { MKTAG('a','v','s','s'), mov_read_avss },
@@ -13001,6 +13092,18 @@ static int mov_read_header(AVFormatContext *s)
             }
         }
 
+        if (st->codecpar->codec_id == AV_CODEC_ID_BRAW && mov->braw_meta_size &&
+            (pb->seekable & AVIO_SEEKABLE_NORMAL)) {
+            err = mov_braw_append_meta(mov, pb, st);
+            if (err < 0)
+                return err;
+        }
+        if (st->codecpar->codec_id == AV_CODEC_ID_BRAW && mov->braw_sidecar) {
+            err = mov_braw_append_sidecar(s, st);
+            if (err < 0)
+                return err;
+        }
+
         if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&
             st->codecpar->codec_id   == AV_CODEC_ID_AAC) {
             sti->skip_samples = st->codecpar->initial_padding;
@@ -13882,6 +13985,7 @@ static const AVOption mov_options[] = {
         .flags = AV_OPT_FLAG_DECODING_PARAM },
     { "decryption_key", "The default media decryption key (hex)", OFFSET(decryption_default_key), AV_OPT_TYPE_BINARY, .flags = AV_OPT_FLAG_DECODING_PARAM },
     { "decryption_keys", "The media decryption keys by KID (hex)", OFFSET(decryption_keys), AV_OPT_TYPE_DICT, .flags = AV_OPT_FLAG_DECODING_PARAM },
+    { "braw_sidecar", "Use the settings of a Blackmagic RAW clip's sidecar file (<clip>.sidecar) when there is one", OFFSET(braw_sidecar), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, FLAGS },
     { "enable_drefs", "Enable external track support.", OFFSET(enable_drefs), AV_OPT_TYPE_BOOL,
         {.i64 = 0}, 0, 1, FLAGS },
     { "max_stts_delta", "treat offsets above this value as invalid", OFFSET(max_stts_delta), AV_OPT_TYPE_INT, {.i64 = UINT_MAX-48000*10 }, 0, UINT_MAX, .flags = AV_OPT_FLAG_DECODING_PARAM },

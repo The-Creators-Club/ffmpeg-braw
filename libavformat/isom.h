@@ -413,6 +413,9 @@ typedef struct MOVContext {
     int ignore_chapters;
     int seek_individually;
     int64_t next_root_atom; ///< offset of the next root atom
+    int64_t braw_meta_pos;  ///< payload of the movie's 'meta' atom, for Blackmagic RAW
+    int64_t braw_meta_size;
+    int braw_sidecar;       ///< option: read a Blackmagic RAW clip's sidecar file
     int export_all;
     int export_xmp;
     int *bitrates;          ///< bitrates read before streams creation
