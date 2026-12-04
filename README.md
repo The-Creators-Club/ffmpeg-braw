@@ -134,7 +134,8 @@ To run:
   second for 8K at 3:1. A disk or network share slower than that plays
   with stutter whatever the decoder does.
 
-There are no ready-made binaries yet: it has to be built (below).
+A Windows (64-bit) build is under [Releases](../../releases) (experimental,
+like everything here). On other systems it has to be built (below).
 
 To build: what FFmpeg needs (a C compiler, make). For the GPU path also
 the Vulkan headers and a GLSL compiler (glslang or shaderc's `glslc`); the
@@ -148,6 +149,8 @@ ffmpeg -gamma "Blackmagic Design Extended Video" -gamut "Rec.709" -i clip.braw .
 ffmpeg -kelvin 4300 -tint 10 -iso 800 -exposure 0.5 -i clip.braw ...
 ffmpeg -output float -i clip.braw ...        # gbrpf32le, values outside 0..1 kept
 ffmpeg -output planes -i clip.braw ...       # the coded sensor planes, for testing
+ffmpeg -lowres 1 -i clip.braw ...            # half size, decoded from half the data: much faster,
+                                             # for proxies and previews (not the URSA Cine 12K yet)
 ffmpeg -hwaccel vulkan -hwaccel_output_format vulkan -i clip.braw ...   # on the GPU
 ffmpeg -h decoder=braw                       # every option
 ```

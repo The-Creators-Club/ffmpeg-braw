@@ -95,6 +95,9 @@ typedef struct BRAWContext {
     int coded_w, coded_h;
     int tile_h;
     int nparts;                 ///< streams per tile that carry data
+    int nparts_read;            ///< how many of them are read (fewer at half size)
+    int table_mode;
+    int lowres;                 ///< 1: half size (the option, where the clip allows it)
     uint8_t deblock[4][2];      ///< edge filter weights (neighbours, centre) by strength
     uint64_t seed[2];
 
@@ -717,6 +720,78 @@ static void idct_chroma(int16_t *dst, ptrdiff_t stride, const int16_t *blk,
     }
 }
 
+/*
+ * Half size (lowres 1). A block's lowest 4x4 frequencies (4x2 for chroma)
+ * become 4x4 (4x2) samples. The matrices are what the full transform makes
+ * of each of those frequencies alone, two neighbouring outputs averaged: the
+ * same scale and phase as the full picture, without its top frequencies.
+ */
+static void half_matrices(BRAWScale *sc)
+{
+    for (int k = 0; k < 4; k++) {
+        float v[8] = { 0 }, o[8];
+
+        v[k] = sc->luma_v[k];
+        IDCT8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], o);
+        for (int n = 0; n < 4; n++)
+            sc->half_lv[n][k] = (o[2 * n] + o[2 * n + 1]) * 0.5f;
+        v[k] = sc->luma_h[k];
+        IDCT8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], o);
+        for (int n = 0; n < 4; n++)
+            sc->half_lh[n][k] = (o[2 * n] + o[2 * n + 1]) * 0.5f;
+        v[k] = sc->chroma_h[k];
+        IDCT8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], o);
+        for (int n = 0; n < 4; n++)
+            sc->half_ch[n][k] = (o[2 * n] + o[2 * n + 1]) * 0.5f;
+    }
+    for (int k = 0; k < 2; k++) {
+        /* idct_chroma()'s 4 points, of frequency k alone */
+        const float v0 = k == 0 ? sc->chroma_v[0] : 0, v1 = k == 1 ? sc->chroma_v[1] : 0;
+        const float a = v0, b = v0, c = v1, e = 0.707106781186548f * v1, g = c + e;
+        const float t[4] = { a + g, b + e, b - e, a - g };
+
+        for (int n = 0; n < 2; n++)
+            sc->half_cv[n][k] = (t[2 * n] + t[2 * n + 1]) * 0.5f;
+    }
+}
+
+static void idct_luma_half(uint16_t *dst, ptrdiff_t stride, const int16_t *blk,
+                           const BRAWScale *sc)
+{
+    float t[4][4];
+
+    for (int u = 0; u < 4; u++)
+        for (int y = 0; y < 4; y++)
+            t[y][u] = blk[u] * sc->half_lv[y][0] + blk[u + 8] * sc->half_lv[y][1] +
+                      blk[u + 16] * sc->half_lv[y][2] + blk[u + 24] * sc->half_lv[y][3];
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 4; x++) {
+            const float o = t[y][0] * sc->half_lh[x][0] + t[y][1] * sc->half_lh[x][1] +
+                            t[y][2] * sc->half_lh[x][2] + t[y][3] * sc->half_lh[x][3];
+            dst[x] = av_clipf(o + 2048.5f, 0.0f, 4095.0f);
+        }
+        dst += stride;
+    }
+}
+
+static void idct_chroma_half(int16_t *dst, ptrdiff_t stride, const int16_t *blk,
+                             const BRAWScale *sc)
+{
+    float t[2][4];
+
+    for (int u = 0; u < 4; u++)
+        for (int y = 0; y < 2; y++)
+            t[y][u] = blk[u] * sc->half_cv[y][0] + blk[u + 8] * sc->half_cv[y][1];
+    for (int y = 0; y < 2; y++) {
+        for (int x = 0; x < 4; x++) {
+            const float o = t[y][0] * sc->half_ch[x][0] + t[y][1] * sc->half_ch[x][1] +
+                            t[y][2] * sc->half_ch[x][2] + t[y][3] * sc->half_ch[x][3];
+            dst[x] = lrintf(roundf(av_clipf(o, -2048.0f, 2047.0f)));
+        }
+        dst += stride;
+    }
+}
+
 static av_always_inline int decode_tile_rows(AVCodecContext *avctx, int n, int hw)
 {
     BRAWContext *s = avctx->priv_data;
@@ -735,7 +810,7 @@ static av_always_inline int decode_tile_rows(AVCodecContext *avctx, int n, int h
     int mb = (tile->y >> 3) * s->mb_stride + (tile->x >> 4);
     int ret, my = 0, mx = 0;
 
-    for (int p = 0; p < s->nparts; p++) {
+    for (int p = 0; p < s->nparts_read; p++) {
         if (!tile->data[p]) {
             ret = AVERROR_INVALIDDATA;
             goto fail;
@@ -752,9 +827,11 @@ static av_always_inline int decode_tile_rows(AVCodecContext *avctx, int n, int h
     prng_next(prng);
 
     if (!hw) {
-        y  = s->y    + tile->y * ys + tile->x;
-        c0 = s->c[0] + (tile->y >> 1) * cs + (tile->x >> 1);
-        c1 = s->c[1] + (tile->y >> 1) * cs + (tile->x >> 1);
+        const int lr = s->lowres;
+
+        y  = s->y    + (tile->y >> lr) * ys + (tile->x >> lr);
+        c0 = s->c[0] + (tile->y >> (lr + 1)) * cs + (tile->x >> (lr + 1));
+        c1 = s->c[1] + (tile->y >> (lr + 1)) * cs + (tile->x >> (lr + 1));
     }
 
     for (my = 0; my < mbh; my++) {
@@ -776,10 +853,10 @@ static av_always_inline int decode_tile_rows(AVCodecContext *avctx, int n, int h
                     for (int i = 0; i < draws; i++)
                         prng_next(prng);
                 }
-                if ((n0 = ret = decode_block(gb, &prev_dc[0], NULL, w,                esc, &nesc, ql, s->scan_luma,   s->part_luma,   64, s->nparts)) < 0 ||
-                    (n1 = ret = decode_block(gb, &prev_dc[0], NULL, w + n0,           esc, &nesc, ql, s->scan_luma,   s->part_luma,   64, s->nparts)) < 0 ||
-                    (n2 = ret = decode_block(gb, &prev_dc[1], NULL, w + n0 + n1,      esc, &nesc, qc, s->scan_chroma, s->part_chroma, 32, s->nparts)) < 0 ||
-                    (n3 = ret = decode_block(gb, &prev_dc[2], NULL, w + n0 + n1 + n2, esc, &nesc, qc, s->scan_chroma, s->part_chroma, 32, s->nparts)) < 0)
+                if ((n0 = ret = decode_block(gb, &prev_dc[0], NULL, w,                esc, &nesc, ql, s->scan_luma,   s->part_luma,   64, s->nparts_read)) < 0 ||
+                    (n1 = ret = decode_block(gb, &prev_dc[0], NULL, w + n0,           esc, &nesc, ql, s->scan_luma,   s->part_luma,   64, s->nparts_read)) < 0 ||
+                    (n2 = ret = decode_block(gb, &prev_dc[1], NULL, w + n0 + n1,      esc, &nesc, qc, s->scan_chroma, s->part_chroma, 32, s->nparts_read)) < 0 ||
+                    (n3 = ret = decode_block(gb, &prev_dc[2], NULL, w + n0 + n1 + n2, esc, &nesc, qc, s->scan_chroma, s->part_chroma, 32, s->nparts_read)) < 0)
                     goto fail;
                 fl[mx] = br_byte(&gb[0]);
                 if (br_left(&gb[0]) < 0) {
@@ -803,30 +880,37 @@ static av_always_inline int decode_tile_rows(AVCodecContext *avctx, int n, int h
             else
                 memset(blk, 0, 4 * 64 * sizeof(int16_t));
 
-            if ((ret = decode_block(gb, &prev_dc[0], blk[0], NULL, NULL, NULL, ql, s->scan_luma,   s->part_luma,   64, s->nparts)) < 0 ||
-                (ret = decode_block(gb, &prev_dc[0], blk[1], NULL, NULL, NULL, ql, s->scan_luma,   s->part_luma,   64, s->nparts)) < 0 ||
-                (ret = decode_block(gb, &prev_dc[1], blk[2], NULL, NULL, NULL, qc, s->scan_chroma, s->part_chroma, 32, s->nparts)) < 0 ||
-                (ret = decode_block(gb, &prev_dc[2], blk[3], NULL, NULL, NULL, qc, s->scan_chroma, s->part_chroma, 32, s->nparts)) < 0)
+            if ((ret = decode_block(gb, &prev_dc[0], blk[0], NULL, NULL, NULL, ql, s->scan_luma,   s->part_luma,   64, s->nparts_read)) < 0 ||
+                (ret = decode_block(gb, &prev_dc[0], blk[1], NULL, NULL, NULL, ql, s->scan_luma,   s->part_luma,   64, s->nparts_read)) < 0 ||
+                (ret = decode_block(gb, &prev_dc[1], blk[2], NULL, NULL, NULL, qc, s->scan_chroma, s->part_chroma, 32, s->nparts_read)) < 0 ||
+                (ret = decode_block(gb, &prev_dc[2], blk[3], NULL, NULL, NULL, qc, s->scan_chroma, s->part_chroma, 32, s->nparts_read)) < 0)
                 goto fail;
             fl[mx] = br_byte(&gb[0]);
             if (br_left(&gb[0]) < 0) {
                 ret = AVERROR_INVALIDDATA;
                 goto fail;
             }
-            idct_luma(y + mx * 16,     ys, blk[0], &s->sh.scale);
-            idct_luma(y + mx * 16 + 8, ys, blk[1], &s->sh.scale);
-            idct_chroma(c0 + mx * 8, cs, blk[2], &s->sh.scale);
-            idct_chroma(c1 + mx * 8, cs, blk[3], &s->sh.scale);
+            if (s->lowres) {
+                idct_luma_half(y + mx * 8,     ys, blk[0], &s->sh.scale);
+                idct_luma_half(y + mx * 8 + 4, ys, blk[1], &s->sh.scale);
+                idct_chroma_half(c0 + mx * 4, cs, blk[2], &s->sh.scale);
+                idct_chroma_half(c1 + mx * 4, cs, blk[3], &s->sh.scale);
+            } else {
+                idct_luma(y + mx * 16,     ys, blk[0], &s->sh.scale);
+                idct_luma(y + mx * 16 + 8, ys, blk[1], &s->sh.scale);
+                idct_chroma(c0 + mx * 8, cs, blk[2], &s->sh.scale);
+                idct_chroma(c1 + mx * 8, cs, blk[3], &s->sh.scale);
+            }
         }
         mb += s->mb_stride;
         if (!hw) {
-            y  += 8 * ys;
-            c0 += 4 * cs;
-            c1 += 4 * cs;
+            y  += (8 >> s->lowres) * ys;
+            c0 += (4 >> s->lowres) * cs;
+            c1 += (4 >> s->lowres) * cs;
         }
     }
     ret = 0;
-    for (int p = 0; p < s->nparts; p++)
+    for (int p = 0; p < s->nparts_read; p++)
         if (br_left(&gb[p]) < 0)
             ret = AVERROR_INVALIDDATA;
     if (hw)
@@ -1129,30 +1213,45 @@ static int parse_frame_header(AVCodecContext *avctx, const uint8_t *buf, int siz
     for (int i = 0; i < 32; i++)
         s->noise_chroma_amp[i] = 16 * amp * (table_mode ? noise_chroma_mul_v3 : noise_chroma_mul_v1)[i];
 
+    /* Half size: a luma block's lowest 4x4 frequencies are scan positions
+     * 0..15 and a chroma block's lowest 4x2 positions 0..7, and with four
+     * partitions every one of them is read from the first two (part_luma,
+     * part_chroma), so the other two are not read at all. Versions
+     * 1 and 2 have one stream and are read whole. The 12K's block mode is
+     * not done at half size. */
+    s->table_mode  = table_mode;
+    s->lowres      = avctx->lowres > 0 && table_mode != 3 && s->output != BRAW_OUTPUT_PLANES;
+    s->nparts_read = s->lowres && s->nparts == 4 ? 2 : s->nparts;
+    if (s->lowres)
+        half_matrices(&s->sh.scale);
+
     return 0;
 }
 
 static int alloc_planes(BRAWContext *s, int own)
 {
     const int mb_w = s->coded_w >> 4, mb_h = s->coded_h >> 3;
+    const int pw = s->coded_w >> s->lowres, ph = s->coded_h >> s->lowres;
 
     s->mb_w      = mb_w;
     s->mb_h      = mb_h;
     s->mb_stride = mb_w;
-    s->y_stride  = s->coded_w;
-    s->c_stride  = s->coded_w >> 1;
+    s->y_stride  = pw;
+    s->c_stride  = pw >> 1;
+    s->sh.mb_w   = mb_w;
+    s->sh.mb_h   = mb_h;
 
     av_fast_malloc(&s->mbflags, &s->mbflags_size, mb_w * mb_h);
     if (!s->mbflags)
         return AVERROR(ENOMEM);
     s->sh.planes = (BRAWPlanes) { .y_stride = s->y_stride, .c_stride = s->c_stride,
-                                  .w = s->coded_w, .h = s->coded_h };
+                                  .w = pw, .h = ph };
     if (!own)
         return 0;
 
-    av_fast_malloc(&s->own_y,    &s->y_size,    (size_t)s->coded_w * s->coded_h * sizeof(*s->y));
-    av_fast_malloc(&s->own_c[0], &s->c_size[0], (size_t)s->c_stride * (s->coded_h >> 1) * sizeof(*s->c[0]));
-    av_fast_malloc(&s->own_c[1], &s->c_size[1], (size_t)s->c_stride * (s->coded_h >> 1) * sizeof(*s->c[1]));
+    av_fast_malloc(&s->own_y,    &s->y_size,    (size_t)pw * ph * sizeof(*s->y));
+    av_fast_malloc(&s->own_c[0], &s->c_size[0], (size_t)s->c_stride * (ph >> 1) * sizeof(*s->c[0]));
+    av_fast_malloc(&s->own_c[1], &s->c_size[1], (size_t)s->c_stride * (ph >> 1) * sizeof(*s->c[1]));
     if (!s->own_y || !s->own_c[0] || !s->own_c[1])
         return AVERROR(ENOMEM);
     s->sh.planes.y    = s->own_y;
@@ -1183,7 +1282,8 @@ static int render_rows(AVCodecContext *avctx, void *arg, int jobnr, int threadnr
     BRAWContext *s = avctx->priv_data;
     const int rows = RENDER_ROWS(s);
     int y0 = jobnr * rows, y1 = FFMIN(y0 + rows, s->out->height);
-    int ret = ff_braw_color_rows(&s->sh.color, &s->sh.planes, s->out, s->clip.crop_x, s->clip.crop_y,
+    int ret = ff_braw_color_rows(&s->sh.color, &s->sh.planes, s->out,
+                                 s->clip.crop_x >> s->lowres, s->clip.crop_y >> s->lowres,
                                  y0, y1, s->output == BRAW_OUTPUT_FLOAT, &s->scratch[threadnr]);
 
     if (ret < 0)
@@ -1214,10 +1314,16 @@ static int picture_window(AVCodecContext *avctx)
         c->crop_w = s->coded_w;
         c->crop_h = s->coded_h;
     }
-    if (avctx->width != c->crop_w || avctx->height != c->crop_h) {
+    /* (at half size the crop's origin is even on every camera seen) */
+    if (avctx->width  != AV_CEIL_RSHIFT(c->crop_w, s->lowres) ||
+        avctx->height != AV_CEIL_RSHIFT(c->crop_h, s->lowres)) {
         int ret = ff_set_dimensions(avctx, c->crop_w, c->crop_h);
         if (ret < 0)
             return ret;
+        /* the lowres option asks for half size; a clip that cannot give it
+         * (the 12K's block mode) comes out whole */
+        avctx->width  = AV_CEIL_RSHIFT(c->crop_w, s->lowres);
+        avctx->height = AV_CEIL_RSHIFT(c->crop_h, s->lowres);
     }
     avctx->coded_width  = s->coded_w;
     avctx->coded_height = s->coded_h;
@@ -1283,6 +1389,8 @@ static int braw_decode_frame(AVCodecContext *avctx, AVFrame *f, int *got_frame,
             ret = ff_set_dimensions(avctx, s->coded_w, s->coded_h);
             if (ret < 0)
                 return ret;
+            avctx->width  = s->coded_w;
+            avctx->height = s->coded_h;
         }
     } else {
         BRAWFrameMeta meta;
@@ -1311,6 +1419,13 @@ static int braw_decode_frame(AVCodecContext *avctx, AVFrame *f, int *got_frame,
                                   s->gamut_compression);
         if (ret < 0)
             return ret;
+        if (s->lowres) {
+            /* half size: a chroma sample per 2x2 luma samples, both planes
+             * centred on the cell, so each pixel takes its cell's sample */
+            s->sh.color.phase[0] = s->sh.color.phase[1] = 0;
+            memset(s->sh.color.nb_luma,   0, sizeof(s->sh.color.nb_luma));
+            memset(s->sh.color.nb_chroma, 0, sizeof(s->sh.color.nb_chroma));
+        }
         ret = picture_window(avctx);
         if (ret < 0)
             return ret;
@@ -1325,8 +1440,9 @@ static int braw_decode_frame(AVCodecContext *avctx, AVFrame *f, int *got_frame,
         return ret;
     if (avctx->hwaccel) {
         s->sh.frame  = f;
-        s->sh.crop_x = s->clip.crop_x;
-        s->sh.crop_y = s->clip.crop_y;
+        s->sh.crop_x = s->clip.crop_x >> s->lowres;
+        s->sh.crop_y = s->clip.crop_y >> s->lowres;
+        s->sh.lowres = s->lowres;
         s->sh.flt    = s->output == BRAW_OUTPUT_FLOAT;
         s->sh.fill_noise        = s->noise;
         s->sh.quant_luma        = s->quant_luma;
@@ -1338,7 +1454,7 @@ static int braw_decode_frame(AVCodecContext *avctx, AVFrame *f, int *got_frame,
         s->sh.noise_chroma_byte = s->noise_chroma_byte;
         s->sh.noise_luma_amp    = s->noise_luma_amp;
         s->sh.noise_chroma_amp  = s->noise_chroma_amp;
-        s->sh.deblocking        = s->deblocking;
+        s->sh.deblocking        = s->deblocking && !s->lowres;
         memcpy(s->sh.deblock, s->deblock, sizeof(s->sh.deblock));
         av_refstruct_unref(&s->sh.hwaccel_picture_private);
         ret = ff_hwaccel_frame_priv_alloc(avctx, &s->sh.hwaccel_picture_private);
@@ -1369,7 +1485,7 @@ static int braw_decode_frame(AVCodecContext *avctx, AVFrame *f, int *got_frame,
     if (atomic_load(&s->tile_error) && (avctx->err_recognition & AV_EF_EXPLODE))
         return AVERROR_INVALIDDATA;
 
-    if (s->deblocking && !avctx->hwaccel) {
+    if (s->deblocking && !s->lowres && !avctx->hwaccel) {
         avctx->execute2(avctx, deblock_h_edges, NULL, NULL, s->mb_h - 1);
         avctx->execute2(avctx, deblock_v_edges, NULL, NULL, s->mb_h);
     }
@@ -1535,6 +1651,7 @@ static const AVClass braw_class = {
 
 const FFCodec ff_braw_decoder = {
     .p.name           = "braw",
+    .p.max_lowres     = 1,
     CODEC_LONG_NAME("Blackmagic RAW"),
     .p.type           = AVMEDIA_TYPE_VIDEO,
     .p.id             = AV_CODEC_ID_BRAW,

@@ -40,6 +40,8 @@ extern const unsigned char ff_braw_color_comp_spv_data[];
 extern const unsigned int ff_braw_color_comp_spv_len;
 extern const unsigned char ff_braw_rgbw_comp_spv_data[];
 extern const unsigned int ff_braw_rgbw_comp_spv_len;
+extern const unsigned char ff_braw_idct_half_comp_spv_data[];
+extern const unsigned int ff_braw_idct_half_comp_spv_len;
 
 const FFVulkanDecodeDescriptor ff_vk_dec_braw_desc = {
     .codec_id         = AV_CODEC_ID_BRAW,
@@ -66,6 +68,7 @@ typedef struct ColorParams {
     uint32_t off_y, off_c[2];
     float luma_v[8], luma_h[8], chroma_v[4], chroma_h[8];
     float grey[2];
+    float half_lv[16], half_lh[16], half_cv[4], half_ch[16];
 } ColorParams;
 
 /* NoiseBuf there */
@@ -93,7 +96,7 @@ typedef struct PushData {
 /* the data buffer: parameters, noise tables, output curve, then per macroblock
  * the noise generator's state, the edge filter flags and where its
  * coefficients are, then the coefficient records (see BRAWShared) */
-#define NOISE_OFFSET  512
+#define NOISE_OFFSET  1024
 #define TABLE_OFFSET  4096
 #define STATE_OFFSET  (TABLE_OFFSET + BRAW_TABLE_SIZE * sizeof(float))
 
@@ -112,6 +115,7 @@ typedef struct BRAWVulkanDecodeContext {
     FFVulkanShader deblock;
     FFVulkanShader color;
     FFVulkanShader rgbw;
+    FFVulkanShader idct_half;
 
     AVRefStructPool *host_pool;
     AVRefStructPool *dev_pool;
@@ -135,7 +139,7 @@ static int vk_braw_start_frame(AVCodecContext          *avctx,
     BRAWVulkanDecodePicture *pp = sh->hwaccel_picture_private;
     const BRAWPlanes *pl = &sh->planes;
 
-    const size_t nb_mb  = (size_t)(pl->w >> 4) * (pl->h >> 3);
+    const size_t nb_mb  = (size_t)sh->mb_w * sh->mb_h;
     const size_t y_size = FFALIGN((size_t)pl->y_stride * pl->h * sizeof(uint16_t), 64);
     const size_t c_size = FFALIGN((size_t)pl->c_stride * (pl->h >> 1) * sizeof(int16_t), 64);
 
@@ -199,7 +203,7 @@ static void fill_params(uint8_t *buf, const BRAWShared *sh,
         .w = pl->w, .h = pl->h, .y_stride = pl->y_stride, .c_stride = pl->c_stride,
         .crop_x = sh->crop_x, .crop_y = sh->crop_y,
         .out_w = sh->frame->width, .out_h = sh->frame->height,
-        .mb_w = pl->w >> 4, .mb_h = pl->h >> 3,
+        .mb_w = sh->mb_w, .mb_h = sh->mb_h,
         .fill_noise = sh->fill_noise,
         .luma_draws = sh->luma_draws, .chroma_draws = sh->chroma_draws,
         .off_table = TABLE_OFFSET, .off_noise = NOISE_OFFSET,
@@ -218,6 +222,10 @@ static void fill_params(uint8_t *buf, const BRAWShared *sh,
     memcpy(p->chroma_h, sh->scale.chroma_h, sizeof(p->chroma_h));
     p->grey[0] = col->grey[0];
     p->grey[1] = col->grey[1];
+    memcpy(p->half_lv, sh->scale.half_lv, sizeof(p->half_lv));
+    memcpy(p->half_lh, sh->scale.half_lh, sizeof(p->half_lh));
+    memcpy(p->half_cv, sh->scale.half_cv, sizeof(p->half_cv));
+    memcpy(p->half_ch, sh->scale.half_ch, sizeof(p->half_ch));
     for (int i = 0; i < 4; i++) {
         p->deblock[2 * i]     = sh->deblock[i][0];
         p->deblock[2 * i + 1] = sh->deblock[i][1];
@@ -281,7 +289,7 @@ static int vk_braw_end_frame(AVCodecContext *avctx)
     BRAWVulkanDecodePicture *pp = sh->hwaccel_picture_private;
     FFVkBuffer *host_buf = pp->host_buf, *dev_buf, *planes_buf = pp->planes_buf, *mid_buf = NULL;
     AVVkFrame *vkf = (AVVkFrame *)sh->frame->data[0];
-    const int mb_w = sh->planes.w >> 4, mb_h = sh->planes.h >> 3;
+    const int mb_w = sh->mb_w, mb_h = sh->mb_h;
     PushData pd = { .planes = planes_buf->address };
     int nb_regions = 1;
 
@@ -397,8 +405,13 @@ static int vk_braw_end_frame(AVCodecContext *avctx)
     if (pp->mid_buf)
         ff_vk_exec_move_dep_refstruct(&ctx->s, exec, &pp->mid_buf);
 
-    /* coefficients to planes: 32 invocations per macroblock */
-    run_pass(&ctx->s, exec, &bv->idct, &pd, mb_w * 8, mb_h * 4);
+    if (sh->lowres) {
+        /* coefficients to half-size planes: one invocation per macroblock */
+        run_pass(&ctx->s, exec, &bv->idct_half, &pd, mb_w, mb_h);
+    } else {
+        /* coefficients to planes: 32 invocations per macroblock */
+        run_pass(&ctx->s, exec, &bv->idct, &pd, mb_w * 8, mb_h * 4);
+    }
     planes_barrier(vk, exec, planes_buf);
 
     if (sh->deblocking) {
@@ -492,6 +505,7 @@ static void vk_decode_braw_uninit(FFVulkanDecodeShared *ctx)
     ff_vk_shader_free(&ctx->s, &bv->deblock);
     ff_vk_shader_free(&ctx->s, &bv->color);
     ff_vk_shader_free(&ctx->s, &bv->rgbw);
+    ff_vk_shader_free(&ctx->s, &bv->idct_half);
     av_refstruct_pool_uninit(&bv->host_pool);
     av_refstruct_pool_uninit(&bv->dev_pool);
     av_refstruct_pool_uninit(&bv->planes_pool);
@@ -519,6 +533,10 @@ static int vk_decode_braw_init(AVCodecContext *avctx)
 
     err = init_shader(&ctx->s, &ctx->exec_pool, &bv->idct, ff_braw_idct_comp_spv_data,
                       ff_braw_idct_comp_spv_len, 32, 4, 0);
+    if (err < 0)
+        return err;
+    err = init_shader(&ctx->s, &ctx->exec_pool, &bv->idct_half, ff_braw_idct_half_comp_spv_data,
+                      ff_braw_idct_half_comp_spv_len, 64, 1, 0);
     if (err < 0)
         return err;
     err = init_shader(&ctx->s, &ctx->exec_pool, &bv->deblock, ff_braw_deblock_comp_spv_data,

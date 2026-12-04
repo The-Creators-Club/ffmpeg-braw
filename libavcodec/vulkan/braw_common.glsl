@@ -49,6 +49,9 @@ struct Params {
     float luma_v[8], luma_h[8], chroma_v[4], chroma_h[8];
     /* 12K (RGBW) sensors: a grey's chroma per unit of luma */
     float grey[2];
+    /* half size: [output sample * 4 + frequency], chroma vertical [n * 2 + k]
+     * (BRAWScale.half_* in braw.h) */
+    float half_lv[16], half_lh[16], half_cv[4], half_ch[16];
 };
 
 layout (buffer_reference, buffer_reference_align = 4, scalar) readonly buffer ParamsBuf {

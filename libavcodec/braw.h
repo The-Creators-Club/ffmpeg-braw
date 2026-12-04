@@ -128,6 +128,11 @@ typedef struct BRAWPlanes {
 typedef struct BRAWScale {
     float luma_v[8], luma_h[8];
     float chroma_v[4], chroma_h[8];
+    /* half size (lowres 1): the low frequencies straight to half as many
+     * samples, [output sample][frequency]. Made from the scales above by the
+     * full transform (each pair of its outputs averaged), so both sizes agree. */
+    float half_lv[4][4], half_lh[4][4];
+    float half_cv[2][2], half_ch[4][4];
 } BRAWScale;
 
 /**
@@ -142,11 +147,14 @@ typedef struct BRAWShared {
     BRAWPlanes planes;              ///< the sensor planes: their size, and without a back end, where they are
     BRAWScale scale;                ///< the current frame's transform scales
     int crop_x, crop_y;             ///< the picture's position in the planes
+    int lowres;                     ///< 1: the planes, and the picture, are half size
+    int mb_w, mb_h;                 ///< macroblocks across and down (16x8 coded luma samples
+                                    ///< each, whatever the planes' size)
     int flt;                        ///< float output
 
     /* A back end makes the planes itself. Its start_frame() says where the
-     * decoder puts what it needs for that, per macroblock (16x8 luma samples,
-     * planes.w / 16 of them in a row): */
+     * decoder puts what it needs for that, per macroblock (16x8 coded luma
+     * samples, mb_w of them in a row): */
     uint64_t *state;                ///< the noise generator's state before the macroblock (2 words)
     uint8_t  *flags;                ///< the edge filter strengths
     uint32_t *mb_off;               ///< where its record starts in the packed coefficient words

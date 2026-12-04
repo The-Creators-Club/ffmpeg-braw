@@ -51,7 +51,8 @@ OBJS-$(CONFIG_PRORES_VULKAN_HWACCEL) += vulkan/prores_vld.comp.spv.o \
 OBJS-$(CONFIG_BRAW_VULKAN_HWACCEL) += vulkan/braw_idct.comp.spv.o \
                                       vulkan/braw_deblock.comp.spv.o \
                                       vulkan/braw_color.comp.spv.o \
-                                      vulkan/braw_rgbw.comp.spv.o
+                                      vulkan/braw_rgbw.comp.spv.o \
+                                      vulkan/braw_idct_half.comp.spv.o
 
 OBJS-$(CONFIG_DPX_VULKAN_HWACCEL) += vulkan/dpx_unpack.comp.spv.o \
                                      vulkan/dpx_copy.comp.spv.o
