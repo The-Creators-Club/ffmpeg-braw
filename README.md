@@ -38,10 +38,11 @@ and anything else built on libavcodec.
   software produces (per camera below).
 - **16-bit or 32-bit float RGB at full resolution.** Float output keeps
   values below 0 and above 1, for HDR, ACES and effects work.
-- **Fast, and faster on a GPU.** Multithreaded on the CPU; with Vulkan a 6K
-  clip decodes at several times real time and an 8K clip of the 12K camera
-  at about 60 frames a second (figures below). The GPU picture is handed to
-  mpv without a copy.
+- **Fast, and faster on a GPU.** On the CPU alone, multithreaded and with
+  AVX2, a 6K clip decodes at about 100 frames a second on 24 threads, and at
+  half size at about 300. With Vulkan 6K runs at up to 300 frames a second
+  and an 8K clip of the 12K camera at about 60 (figures below). The GPU
+  picture is handed to mpv without a copy.
 - **Playback in mpv**, with sound, frame stepping and exact seeking (every
   frame is a key frame; a seek takes about 30 ms on the GPU).
 - **Metadata, timecode and sound.** `ffprobe` shows the camera, firmware,
@@ -149,7 +150,7 @@ ffmpeg -gamma "Blackmagic Design Extended Video" -gamut "Rec.709" -i clip.braw .
 ffmpeg -kelvin 4300 -tint 10 -iso 800 -exposure 0.5 -i clip.braw ...
 ffmpeg -output float -i clip.braw ...        # gbrpf32le, values outside 0..1 kept
 ffmpeg -output planes -i clip.braw ...       # the coded sensor planes, for testing
-ffmpeg -lowres 1 -i clip.braw ...            # half size, decoded from half the data: much faster,
+ffmpeg -lowres 1 -i clip.braw ...            # half size, decoded from half the data: about three times as fast,
                                              # for proxies and previews (not the URSA Cine 12K yet)
 ffmpeg -hwaccel vulkan -hwaccel_output_format vulkan -i clip.braw ...   # on the GPU
 ffmpeg -h decoder=braw                       # every option
@@ -196,7 +197,8 @@ where FFmpeg has a name for the chosen gamma and gamut (Blackmagic Design
 Film has none and is left untagged).
 
 Not there yet: embedded and sidecar 3D LUTs, highlight recovery,
-reduced-resolution decoding, generation 4 colour science.
+sizes below a half, half size for the URSA Cine 12K, generation 4 colour
+science.
 
 Playing clips in mpv, with a build script for Windows:
 [`doc/braw/MPV.md`](doc/braw/MPV.md).
@@ -205,17 +207,23 @@ Playing clips in mpv, with a build script for Windows:
 
 Measured on the test machine above while it was in use, decoding to
 full-resolution 16-bit RGB with nothing done to the frames afterwards
-(`-f null`). Figures move by a few per cent between runs.
+(`-f null`). CPU figures move by about 10 per cent between runs. They need
+a processor with AVX2 (any from about the last ten years) and a build made
+with GCC or Clang; without either the picture is the same, but slower.
 
 PYXIS 6K, 6048x4032 (24 megapixels a frame), 12:1:
 
 | | frames a second |
 |---|---|
-| CPU, 1 thread | 3 |
-| CPU, 4 threads | 12 |
-| CPU, 8 threads | 24 |
-| CPU, 16 threads | 40 |
-| CPU, 24 threads | 52 |
+| CPU, 1 thread | 8 |
+| CPU, 4 threads | 30 |
+| CPU, 8 threads | 47 |
+| CPU, 16 threads | 80 |
+| CPU, 24 threads | 105 |
+| CPU, half size (`-lowres 1`), 1 thread | 21 |
+| CPU, half size, 4 threads | 86 |
+| CPU, half size, 8 threads | 165 |
+| CPU, half size, 24 threads | 320 |
 | Vulkan, picture kept on the GPU, 4 threads | 145 |
 | Vulkan, 8 threads | 258 |
 | Vulkan, 12 threads | 270 to 305 |
@@ -225,16 +233,20 @@ URSA Cine 12K LF, 8192x5360 (44 megapixels and 15 MB of data a frame), 3:1:
 
 | | frames a second |
 |---|---|
-| CPU, 24 threads | 12 |
+| CPU, 8 threads | 11 |
+| CPU, 16 threads | 17 |
+| CPU, 24 threads | 21 |
 | Vulkan, picture kept on the GPU, 6 threads | 53 |
 | Vulkan, 8 threads or more | 60 (58 to 66 between runs) |
 
 What that means in practice:
 
 - **6K plays in real time on the CPU alone** on a current desktop
-  processor: 24 fps needs about 8 threads, 30 fps about 12.
-- **8K from the 12K camera does not** (12 fps on 24 cores); it needs the
-  GPU, where it plays with room to spare.
+  processor: 24 fps needs about 4 threads, 30 fps about 6.
+- **8K from the 12K camera does not quite** (21 fps on 24 threads); it needs
+  the GPU, where it plays with room to spare.
+- **For proxies and previews, half size is the fast way** on the CPU: about
+  three times the speed of the full picture.
 - **On the GPU, 6K leaves most of the card idle**: a frame costs it about
   3.3 ms, so playback at 30 fps keeps it about a tenth busy. An 8K frame
   costs about 13 ms.
@@ -247,8 +259,7 @@ What that means in practice:
   the faster choice; use the GPU path for display or with a GPU encoder.
 - The GPU picture is within one 16-bit step of the CPU decoder's in all
   but a handful of samples.
-- In mpv an exact seek takes about 32 ms on the GPU and about 93 ms on the
-  CPU (6K).
+- In mpv an exact seek takes about 32 ms on the GPU (6K).
 
 ## Branches
 

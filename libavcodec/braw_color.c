@@ -46,6 +46,16 @@
 #include "braw.h"
 #include "braw_cameras.h"
 
+/* The colour stage is built twice, the second time for AVX2, along with a
+ * few loops written out for it. */
+#if ARCH_X86_64 && defined(__GNUC__) && !defined(__AVX2__)
+#include <immintrin.h>
+#define BRAW_AVX2 1
+#define TARGET_AVX2 __attribute__((target("avx2")))
+#else
+#define BRAW_AVX2 0
+#endif
+
 /* The per-pixel loops select between values, one of which holds a division;
  * gcc only turns that into vector code if it may compute the division where
  * its result is not used, which it does not do while it thinks a floating
@@ -1255,6 +1265,53 @@ static av_always_inline void luma_weights(float *w, const uint16_t *l, int n, fl
         w[i] = FFMAX((float)l[i] - fl, nz);
 }
 
+#if BRAW_AVX2
+/* The output curve for as many of n values as fill whole vectors; returns
+ * how many. The two table entries a value lies between are read as one. */
+TARGET_AVX2
+static int curve_avx2(const float *table, const int *idx, const float *frac, float *dst, int n)
+{
+    int i;
+
+    for (i = 0; i + 8 <= n; i += 8) {
+#define PAIR(j) _mm_castpd_ps(_mm_load_sd((const double *)(table + idx[i + (j)])))
+        const __m128 p01 = _mm_movelh_ps(PAIR(0), PAIR(1)), p23 = _mm_movelh_ps(PAIR(2), PAIR(3));
+        const __m128 p45 = _mm_movelh_ps(PAIR(4), PAIR(5)), p67 = _mm_movelh_ps(PAIR(6), PAIR(7));
+#undef PAIR
+        const __m256 lo = _mm256_insertf128_ps(_mm256_castps128_ps256(p01), p45, 1);
+        const __m256 hi = _mm256_insertf128_ps(_mm256_castps128_ps256(p23), p67, 1);
+        const __m256 a  = _mm256_shuffle_ps(lo, hi, 0x88), b = _mm256_shuffle_ps(lo, hi, 0xdd);
+
+        _mm256_storeu_ps(dst + i, _mm256_add_ps(a, _mm256_mul_ps(_mm256_sub_ps(b, a),
+                                                                 _mm256_loadu_ps(frac + i))));
+    }
+    return i;
+}
+
+/* A picture row's values into the frame, past the cache: the frame is larger
+ * than any cache, and an ordinary store would first read the memory it is
+ * about to overwrite. dst must be aligned to 32 bytes. Returns how many are done. */
+TARGET_AVX2
+static int store_avx2(uint8_t *dst, const float *src, int n, int flt)
+{
+    const __m256 zero = _mm256_setzero_ps(), one = _mm256_set1_ps(1.0f), top = _mm256_set1_ps(65535.0f);
+    int i;
+
+    if (flt) {
+        for (i = 0; i + 8 <= n; i += 8)
+            _mm256_stream_ps((float *)dst + i, _mm256_loadu_ps(src + i));
+        return i;
+    }
+#define LEVEL(o) _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(src + (o)), zero), one), top))
+    for (i = 0; i + 16 <= n; i += 16) {
+        const __m256i v = _mm256_packus_epi32(LEVEL(i), LEVEL(i + 8));
+        _mm256_stream_si256((__m256i *)(dst + 2 * i), _mm256_permute4x64_epi64(v, 0xd8));
+    }
+#undef LEVEL
+    return i;
+}
+#endif
+
 /**
  * Rows of the picture. Each row goes through in chunks, and each step of
  * the work is a plain loop over a chunk, so that the compiler can vectorise
@@ -1262,10 +1319,17 @@ static av_always_inline void luma_weights(float *w, const uint16_t *l, int n, fl
  */
 /* Linear camera RGB to the picture: gamut, curve, saturation, and into the frame. */
 static av_always_inline void develop_chunk(const BRAWColor *col, float *r, float *g, float *b, int n,
-                                           AVFrame *frame, int ox, int oy, int flt)
+                                           AVFrame *frame, int ox, int oy, int flt, int avx2)
 {
     static const uint8_t plane[3] = { 2, 0, 1 };    /* R, G, B in a GBR frame */
-    const float *const m = col->m[0], *const md = col->m[1], *const gc = col->gc;
+    /* Copies, not pointers into col: the compiler cannot tell that r, g and b
+     * are not in there, and a value that has to be read again under a
+     * condition keeps the loop below from being vectorised. */
+    const float m[6]  = { col->m[0][0], col->m[0][1], col->m[0][2], col->m[0][3], col->m[0][4], col->m[0][5] };
+    const float md[6] = { col->m[1][0], col->m[1][1], col->m[1][2], col->m[1][3], col->m[1][4], col->m[1][5] };
+    const float gc0 = col->gc[0], gc1 = col->gc[1], gc2 = col->gc[2];
+    const float gc3 = col->gc[3], gc4 = col->gc[4], gc5 = col->gc[5];
+    const int compress = col->compress;
     const float scale = col->scale, sat = col->sat, black = col->black;
     const float *const table = col->table;
     float frac[3][CHUNK];
@@ -1278,21 +1342,21 @@ static av_always_inline void develop_chunk(const BRAWColor *col, float *r, float
         float a1 = m[2] * p + m[3] * q + b[i];
         float a2 = m[4] * p + m[5] * q + b[i];
 
-        if (col->compress) {
+        if (compress) {
             /* pull strongly saturated colours towards the desaturated matrix */
             const float b0 = md[0] * p + md[1] * q + b[i];
             const float b1 = md[2] * p + md[3] * q + b[i];
             const float b2 = md[4] * p + md[5] * q + b[i];
             const float d0 = a0 - black, d1 = a1 - black, d2 = a2 - black;
             const float sum = FFMAX(d0 + d1 + d2, 0.0001f);
-            const float f   = av_clipf(sum * gc[0] + gc[1], 0.0f, 1.0f);
+            const float f   = av_clipf(sum * gc0 + gc1, 0.0f, 1.0f);
             const float lo  = FFMIN3(d0, d1, d2), hi = FFMAX3(d0, d1, d2);
             const float s   = ((hi + sum - 4.0f * lo) / sum) * 0.5f;
-            const float t   = s > gc[5] ? s * gc[2] + gc[3] : s;
+            const float t   = s > gc5 ? s * gc2 + gc3 : s;
             float k = s > 0.0f ? t / s : 1.0f;
 
             k   = 1.0f + (k - 1.0f) * f;
-            k   = (1.0f - k) * gc[4];
+            k   = (1.0f - k) * gc4;
             a0 += (b0 - a0) * k;
             a1 += (b1 - a1) * k;
             a2 += (b2 - a2) * k;
@@ -1309,10 +1373,18 @@ static av_always_inline void develop_chunk(const BRAWColor *col, float *r, float
     }
 
     /* through the output curve */
-    for (int i = 0; i < n; i++) {
-        r[i] = table[idx[0][i]] + (table[idx[0][i] + 1] - table[idx[0][i]]) * frac[0][i];
-        g[i] = table[idx[1][i]] + (table[idx[1][i] + 1] - table[idx[1][i]]) * frac[1][i];
-        b[i] = table[idx[2][i]] + (table[idx[2][i] + 1] - table[idx[2][i]]) * frac[2][i];
+    for (int p = 0; p < 3; p++) {
+        float *const d = p == 0 ? r : p == 1 ? g : b;
+        int i = 0;
+
+#if BRAW_AVX2
+        if (avx2)
+            i = curve_avx2(table, idx[p], frac[p], d, n);
+#endif
+        for (; i < n; i++) {
+            const float *const e = table + idx[p][i];
+            d[i] = e[0] + (e[1] - e[0]) * frac[p][i];
+        }
     }
     if (col->saturate) {
         for (int i = 0; i < n; i++) {
@@ -1326,20 +1398,26 @@ static av_always_inline void develop_chunk(const BRAWColor *col, float *r, float
 
     for (int p = 0; p < 3; p++) {
         const float *src = p == 0 ? r : p == 1 ? g : b;
-        uint8_t *dst = frame->data[plane[p]] + oy * frame->linesize[plane[p]];
+        uint8_t *dst = frame->data[plane[p]] + oy * frame->linesize[plane[p]] +
+                       ox * (flt ? sizeof(float) : sizeof(uint16_t));
+        int i = 0;
 
+#if BRAW_AVX2
+        if (avx2 && !((uintptr_t)dst & 31))
+            i = store_avx2(dst, src, n, flt);
+#endif
         if (flt) {
-            memcpy(dst + ox * sizeof(float), src, n * sizeof(float));
+            memcpy(dst + i * sizeof(float), src + i, (n - i) * sizeof(float));
         } else {
-            uint16_t *d = (uint16_t *)dst + ox;
-            for (int i = 0; i < n; i++)
+            uint16_t *d = (uint16_t *)dst;
+            for (; i < n; i++)
                 d[i] = (int)(av_clipf(src[i], 0.0f, 1.0f) * 65535.0f);
         }
     }
 }
 
 static av_always_inline void color_rows(const BRAWColor *col, const BRAWPlanes *pl, AVFrame *frame,
-                                        int crop_x, int crop_y, int y0, int y1, int flt)
+                                        int crop_x, int crop_y, int y0, int y1, int flt, int avx2)
 {
     const ptrdiff_t ls = pl->y_stride, cs = pl->c_stride;
     const float fl = col->luma_floor, nz = col->noise, top = col->max;
@@ -1351,8 +1429,12 @@ static av_always_inline void color_rows(const BRAWColor *col, const BRAWPlanes *
     /* the fast path reads one sample around each pixel */
     const int inside_x = crop_x >= 2 && crop_x + w <= pl->w - 2 && !(pl->w & 1);
 
+    /* both chroma planes sampled at the first photosite of a cell (see chroma_layout()) */
+    const int same_site = !col->phase[0] && !col->phase[1] && crop_x >= 0 && crop_x + w <= pl->w;
+
     for (int oy = y0; oy < y1; oy++) {
         const int y = crop_y + oy;
+        const int one_site = same_site && y >= 0 && y < pl->h;
         const int inside = inside_x && y >= 2 && y < pl->h - 2 && col->phase[0] != col->phase[1];
 
         for (int ox = 0; ox < w; ox += CHUNK) {
@@ -1392,6 +1474,28 @@ static av_always_inline void color_rows(const BRAWColor *col, const BRAWPlanes *
                         }
                     }
                 }
+            } else if (one_site) {
+                /* half size: every pixel has the chroma of its own 2x2 cell.
+                 * What chroma_at() makes of that, rounding included. */
+                float lw[CHUNK];
+
+                for (int i = 0; i < n; i++)
+                    lw[i] = FFMAX((float)l[i] - fl, nz);
+                for (int k = 0; k < 2; k++) {
+                    const int16_t *row = pl->c[k] + (y >> 1) * cs + (x0 >> 1);
+                    const int odd = x0 & 1, pairs = (n + odd + 1) >> 1;
+                    const int weighted = !col->directed;
+                    float e[CHUNK + 2];
+                    float *out = c[k];
+
+                    for (int j = 0; j < pairs; j++)
+                        e[2 * j] = e[2 * j + 1] = row[j];
+                    for (int i = 0; i < n; i++) {
+                        const float v   = e[i + odd];
+                        const float mid = lw[i] * (v * 4.0f) / (lw[i] + lw[i] + lw[i] + lw[i]);
+                        out[i] = weighted && (((i ^ odd) | y) & 1) ? mid : v;
+                    }
+                }
             } else if (inside) {
                 float lw[CHUNK + 2];
 
@@ -1423,18 +1527,18 @@ static av_always_inline void color_rows(const BRAWColor *col, const BRAWPlanes *
                 b[i] = av_clipf(v2 * g2 + o2, 0.0f, top);
             }
 
-            develop_chunk(col, r, g, b, n, frame, ox, oy, flt);
+            develop_chunk(col, r, g, b, n, frame, ox, oy, flt, avx2);
         }
     }
 }
 
-#if ARCH_X86_64 && defined(__GNUC__) && !defined(__AVX2__)
-#define BRAW_AVX2 1
-__attribute__((target("avx2")))
+#if BRAW_AVX2
+TARGET_AVX2
 static void color_rows_avx2(const BRAWColor *col, const BRAWPlanes *pl, AVFrame *frame,
                             int crop_x, int crop_y, int y0, int y1, int flt)
 {
-    color_rows(col, pl, frame, crop_x, crop_y, y0, y1, flt);
+    color_rows(col, pl, frame, crop_x, crop_y, y0, y1, flt, 1);
+    _mm_sfence();
 }
 #endif
 
@@ -1454,6 +1558,13 @@ static void color_rows_avx2(const BRAWColor *col, const BRAWPlanes *pl, AVFrame 
  * size; they are the same at every ISO.
  */
 #define RGBW_REACH 9
+/* Step 2 looks at 19 rows of step 1's result. Only those are kept, and of
+ * them only a strip of the picture's width at a time, so that they stay in
+ * the processor's own cache; whole rows for a whole job are 8 MB a thread,
+ * and with many threads all of them wait for memory. */
+#define RGBW_ROWS  (2 * RGBW_REACH + 1)
+#define RGBW_STRIP 1024                     /* a multiple of CHUNK */
+#define RGBW_PAD   (2 * RGBW_REACH + 2)     /* room on each side of a strip */
 
 /* step 1's inputs for one row of chroma samples: the luma under each
  * sample, and both chroma values made linear */
@@ -1538,7 +1649,7 @@ static av_always_inline void rgbw_row(const BRAWColor *col, const BRAWPlanes *pl
     float *const u0 = scratch + 3 * ns * turn, *const a0 = u0 + ns, *const b0 = a0 + ns;
     float *const u1 = scratch + 3 * ns * !turn, *const a1 = u1 + ns, *const b1 = a1 + ns;
     float *const yp = scratch + 6 * ns, *const lp = yp + half;
-    float *const ty = lp + half,        *const tb = ty + half, *const tr = tb + half;
+    float *const out = lp + half;               /* by phase: luma and the two chroma values */
     const uint16_t *const l = pl->y + (ptrdiff_t)y * pl->y_stride;
 
     if (both)
@@ -1559,12 +1670,19 @@ static av_always_inline void rgbw_row(const BRAWColor *col, const BRAWPlanes *pl
             lp[j] = col->rgbw_under[v];
         }
         rgbw_pixels(col, wt, cnt, u0 + so, a0 + so, b0 + so, u1 + so, a1 + so, b1 + so,
-                    yp, lp, ty, tb, tr);
-        for (int j = 0, ox = first - crop_x; j < cnt; j++, ox += 2) {
-            dst[0][ox] = ty[j];
-            dst[1][ox] = tb[j];
-            dst[2][ox] = tr[j];
+                    yp, lp, out + 3 * p * half, out + (3 * p + 1) * half, out + (3 * p + 2) * half);
+    }
+    for (int k = 0; k < 3; k++) {
+        const float *restrict const e = out + (3 *  (crop_x & 1) + k) * half;
+        const float *restrict const o = out + (3 * !(crop_x & 1) + k) * half;
+        float *restrict const d = dst[k];
+
+        for (int j = 0; j < w >> 1; j++) {
+            d[2 * j]     = e[j];
+            d[2 * j + 1] = o[j];
         }
+        if (w & 1)
+            d[w - 1] = e[w >> 1];
     }
     /* step 2 reads past the picture's sides: the edge again */
     for (int p = 0; p < 3; p++)
@@ -1615,9 +1733,99 @@ static av_always_inline void rgbw_blur(const float *restrict t0, float *restrict
         low[i] += t0[i] * k;
 }
 
+#if BRAW_AVX2
+/* What rgbw_gather() and rgbw_spread() add up over the 25 points, one vector
+ * of pixels at a time, so that the sums stay in registers. The additions
+ * are the same ones in the same order. t: the five rows of each plane.
+ * Returns how many of the n pixels are done. */
+TARGET_AVX2
+static int rgbw_around_avx2(const float *const t[3][5], const float *c0,
+                            float *ws, float *s0, float *s1, float *d0, float *d1, float *d2, int n)
+{
+    const __m256 sign = _mm256_set1_ps(-0.0f), one = _mm256_set1_ps(1.0f), zero = _mm256_setzero_ps();
+    const __m256 alike = _mm256_set1_ps(0.00122074f), count = _mm256_set1_ps(25.0f);
+    int i;
+
+#define POINTS(P) P(-RGBW_REACH) P(-4) P(0) P(4) P(RGBW_REACH)
+    for (i = 0; i + 8 <= n; i += 8) {
+        const __m256 c = _mm256_loadu_ps(c0 + i);
+        __m256 w = zero, a = zero, b = zero, m0 = zero, m1 = zero, m2 = zero;
+        __m256 e0 = zero, e1 = zero, e2 = zero;
+
+        for (int y = 0; y < 5; y++) {
+            const float *const p0 = t[0][y] + i, *const p1 = t[1][y] + i, *const p2 = t[2][y] + i;
+#define GATHER(dx) {                                                                            \
+            const __m256 v0 = _mm256_loadu_ps(p0 + (dx)), v1 = _mm256_loadu_ps(p1 + (dx));      \
+            const __m256 v2 = _mm256_loadu_ps(p2 + (dx));                                       \
+            const __m256 far = _mm256_mul_ps(_mm256_andnot_ps(sign, _mm256_sub_ps(v0, c)), alike); \
+            const __m256 wt = _mm256_max_ps(_mm256_sub_ps(one, far), zero);                     \
+            w  = _mm256_add_ps(w,  wt);                                                         \
+            a  = _mm256_add_ps(a,  _mm256_mul_ps(v1, wt));                                      \
+            b  = _mm256_add_ps(b,  _mm256_mul_ps(v2, wt));                                      \
+            m0 = _mm256_add_ps(m0, v0);                                                         \
+            m1 = _mm256_add_ps(m1, v1);                                                         \
+            m2 = _mm256_add_ps(m2, v2);                                                         \
+            }
+            POINTS(GATHER)
+        }
+        _mm256_storeu_ps(ws + i, w);
+        _mm256_storeu_ps(s0 + i, a);
+        _mm256_storeu_ps(s1 + i, b);
+        m0 = _mm256_div_ps(m0, count);
+        m1 = _mm256_div_ps(m1, count);
+        m2 = _mm256_div_ps(m2, count);
+        for (int y = 0; y < 5; y++) {
+            const float *const p0 = t[0][y] + i, *const p1 = t[1][y] + i, *const p2 = t[2][y] + i;
+#define FROM(p, dx, m) _mm256_andnot_ps(sign, _mm256_sub_ps(_mm256_loadu_ps((p) + (dx)), m))
+#define SPREAD(dx)                                      \
+            e0 = _mm256_add_ps(e0, FROM(p0, dx, m0));   \
+            e1 = _mm256_add_ps(e1, FROM(p1, dx, m1));   \
+            e2 = _mm256_add_ps(e2, FROM(p2, dx, m2));
+            POINTS(SPREAD)
+        }
+        _mm256_storeu_ps(d0 + i, e0);
+        _mm256_storeu_ps(d1 + i, e1);
+        _mm256_storeu_ps(d2 + i, e2);
+    }
+#undef SPREAD
+#undef FROM
+#undef GATHER
+#undef POINTS
+    return i;
+}
+
+/* rgbw_blur() over its 25 points, in the same way */
+TARGET_AVX2
+static int rgbw_blur_avx2(const float *const t[5], const float k[5][5], float *low, int n)
+{
+    int i;
+
+    for (i = 0; i + 32 <= n; i += 32) {
+        __m256 v0 = _mm256_setzero_ps(), v1 = v0, v2 = v0, v3 = v0;
+
+        for (int y = 0; y < 5; y++) {
+            for (int x = 0; x < 5; x++) {
+                const float *const p = t[y] + i + x - 2;
+                const __m256 f = _mm256_set1_ps(k[y][x]);
+
+                v0 = _mm256_add_ps(v0, _mm256_mul_ps(_mm256_loadu_ps(p),      f));
+                v1 = _mm256_add_ps(v1, _mm256_mul_ps(_mm256_loadu_ps(p +  8), f));
+                v2 = _mm256_add_ps(v2, _mm256_mul_ps(_mm256_loadu_ps(p + 16), f));
+                v3 = _mm256_add_ps(v3, _mm256_mul_ps(_mm256_loadu_ps(p + 24), f));
+            }
+        }
+        _mm256_storeu_ps(low + i,      v0);
+        _mm256_storeu_ps(low + i +  8, v1);
+        _mm256_storeu_ps(low + i + 16, v2);
+        _mm256_storeu_ps(low + i + 24, v3);
+    }
+    return i;
+}
+#endif
+
 static av_always_inline int color_rows_rgbw(const BRAWColor *col, const BRAWPlanes *pl, AVFrame *frame,
                                             int crop_x, int crop_y, int y0, int y1, int flt,
-                                            BRAWScratch *sc)
+                                            BRAWScratch *sc, int avx2)
 {
     static const int8_t reach[5] = { -RGBW_REACH, -4, 0, 4, RGBW_REACH };
     /* a 5x5 Gaussian of sigma 0.4 */
@@ -1632,79 +1840,108 @@ static av_always_inline int color_rows_rgbw(const BRAWColor *col, const BRAWPlan
     const float sharp = 34.84444f, sharp_lo = 10.97643f, sharp_hi = -8.0f, sharp_hi_at = 2.0f;
     const float black = col->black;
     const int w = frame->width, h = frame->height;
-    const int first = FFMAX(y0 - RGBW_REACH, 0), last = FFMIN(y1 + RGBW_REACH, h);
-    const ptrdiff_t stride = FFALIGN(w + 2 * RGBW_REACH, 16);
-    const size_t rows = (size_t)(last - first) * 3 * stride;
+    const ptrdiff_t stride = FFALIGN(RGBW_STRIP + 2 * RGBW_PAD, 16);
+    const size_t rows = RGBW_ROWS * 3 * stride;
+    const int half = (RGBW_STRIP + 2 * RGBW_PAD) / 2 + 4;
     float *buf, *scratch;
-    int have = INT_MIN, flip = 0;
 
-    /* kept from one job to the next: getting 8 MB anew each time costs more than the work */
-    av_fast_malloc(&sc->buf, &sc->size, (rows + 6 * ((w >> 1) + 4) + 5 * ((w >> 1) + 1)) * sizeof(*buf));
+    /* kept from one job to the next */
+    av_fast_malloc(&sc->buf, &sc->size, (rows + (6 + 8) * half) * sizeof(*buf));
     if (!sc->buf)
         return AVERROR(ENOMEM);
     buf     = sc->buf;
     scratch = buf + rows;
-#define ROW(y, p) (buf + ((size_t)(av_clip(y, 0, h - 1) - first) * 3 + (p)) * stride + RGBW_REACH)
-    for (int y = first; y < last; y++) {
-        float *const dst[3] = { ROW(y, 0), ROW(y, 1), ROW(y, 2) };
-        rgbw_row(col, pl, dst, crop_x, crop_y + y, w, scratch, &have, &flip);
-    }
+/* plane p of row y, at the strip's first pixel */
+#define ROW(y, p) (buf + ((size_t)(av_clip(y, 0, h - 1) % RGBW_ROWS) * 3 + (p)) * stride + RGBW_PAD)
+    for (int sx = 0; sx < w; sx += RGBW_STRIP) {
+        const int ex = FFMIN(sx + RGBW_STRIP, w);
+        /* step 1 goes as far to the sides as step 2 reads (and starts at an even distance) */
+        const int lx = FFMAX(sx - RGBW_REACH - 1, 0), rx = FFMIN(ex + RGBW_REACH, w);
+        int have = INT_MIN, flip = 0, next = FFMAX(y0 - RGBW_REACH, 0);
 
-    for (int oy = y0; oy < y1; oy++) {
-        for (int ox = 0; ox < w; ox += CHUNK) {
-            const int n = FFMIN(CHUNK, w - ox);
-            const float *const c0 = ROW(oy, 0) + ox, *const c1 = ROW(oy, 1) + ox, *const c2 = ROW(oy, 2) + ox;
-            float ws[CHUNK] = { 0 }, s0[CHUNK] = { 0 }, s1[CHUNK] = { 0 }, low[CHUNK] = { 0 };
-            float m0[CHUNK] = { 0 }, m1[CHUNK] = { 0 }, m2[CHUNK] = { 0 };
-            float d0[CHUNK] = { 0 }, d1[CHUNK] = { 0 }, d2[CHUNK] = { 0 };
-            float r[CHUNK], g[CHUNK], b[CHUNK];
-
-            /* 25 points around: chroma where the luma is alike, and the average of all */
-            for (int j = 0; j < 25; j++) {
-                const int ty = oy + reach[j / 5], tx = ox + reach[j % 5];
-                const float *const t0 = ROW(ty, 0) + tx, *const t1 = ROW(ty, 1) + tx, *const t2 = ROW(ty, 2) + tx;
-
-                rgbw_gather(t0, t1, t2, c0, ws, s0, s1, m0, m1, m2, n);
+        for (int oy = y0; oy < y1; oy++) {
+            for (; next <= FFMIN(oy + RGBW_REACH, h - 1); next++) {
+                float *const dst[3] = { ROW(next, 0) + lx - sx, ROW(next, 1) + lx - sx, ROW(next, 2) + lx - sx };
+                rgbw_row(col, pl, dst, crop_x + lx, crop_y + next, rx - lx, scratch, &have, &flip);
             }
-            for (int i = 0; i < n; i++) {
-                m0[i] /= 25.0f;
-                m1[i] /= 25.0f;
-                m2[i] /= 25.0f;
-            }
-            /* how far the points are from their average: how flat it is here */
-            for (int j = 0; j < 25; j++) {
-                const int ty = oy + reach[j / 5], tx = ox + reach[j % 5];
-                const float *const t0 = ROW(ty, 0) + tx, *const t1 = ROW(ty, 1) + tx, *const t2 = ROW(ty, 2) + tx;
+            for (int ox = sx; ox < ex; ox += CHUNK) {
+                const int n = FFMIN(CHUNK, ex - ox), bx = ox - sx;
+                const float *const c0 = ROW(oy, 0) + bx, *const c1 = ROW(oy, 1) + bx, *const c2 = ROW(oy, 2) + bx;
+                float ws[CHUNK] = { 0 }, s0[CHUNK] = { 0 }, s1[CHUNK] = { 0 }, low[CHUNK] = { 0 };
+                float m0[CHUNK] = { 0 }, m1[CHUNK] = { 0 }, m2[CHUNK] = { 0 };
+                float d0[CHUNK] = { 0 }, d1[CHUNK] = { 0 }, d2[CHUNK] = { 0 };
+                float r[CHUNK], g[CHUNK], b[CHUNK];
+                int done = 0;
 
-                rgbw_spread(t0, t1, t2, m0, m1, m2, d0, d1, d2, n);
-            }
-            /* the luma, blurred */
-            for (int dy = -2; dy <= 2; dy++) {
-                for (int dx = -2; dx <= 2; dx++) {
-                    rgbw_blur(ROW(oy + dy, 0) + ox + dx, low, blur[dy + 2][dx + 2], n);
+#if BRAW_AVX2
+                if (avx2) {
+                    const float *t[3][5];
+
+                    for (int p = 0; p < 3; p++)
+                        for (int j = 0; j < 5; j++)
+                            t[p][j] = ROW(oy + reach[j], p) + bx;
+                    done = rgbw_around_avx2(t, c0, ws, s0, s1, d0, d1, d2, n);
                 }
-            }
-            for (int i = 0; i < n; i++) {
-                /* the flatter, the more of the averaged chroma */
-                float k = av_clipf(d0[i] * unit + d1[i] * unit + d2[i] * unit, 0.0f, 1.0f) * 1.2f;
-                /* unsharp mask on the luma, held back in the shadows and near the top */
-                const float level = c0[i] * unit;
-                const float amount = sharp * av_clipf(level * sharp_lo, 0.0f, 1.0f) *
-                                     av_clipf(level * sharp_hi + sharp_hi_at, 0.0f, 1.0f);
-                const float yv = c0[i] + amount * (c0[i] - low[i]);
-                float cb, cr, v0, v1, v2;
+#endif
+                /* 25 points around: chroma where the luma is alike, and the average of all */
+                for (int j = 0; j < 25 && done < n; j++) {
+                    const int ty = oy + reach[j / 5], tx = bx + done + reach[j % 5];
+                    const float *const t0 = ROW(ty, 0) + tx, *const t1 = ROW(ty, 1) + tx, *const t2 = ROW(ty, 2) + tx;
 
-                k  = 1.0f - av_clipf(k, 0.0f, 1.0f);
-                cb = c1[i] + (s0[i] / ws[i] - c1[i]) * k;
-                cr = c2[i] + (s1[i] / ws[i] - c2[i]) * k;
-                v0 = yv + (cr * 1.5748f);
-                v1 = yv + (cb * -0.1873f) + (cr * -0.4681f);
-                v2 = yv + (cb * 1.8556f);
-                r[i] = (v0 * v0) * (v0 < 0.0f ? -sq : sq) + black;
-                g[i] = (v1 * v1) * (v1 < 0.0f ? -sq : sq) + black;
-                b[i] = (v2 * v2) * (v2 < 0.0f ? -sq : sq) + black;
+                    rgbw_gather(t0, t1, t2, c0 + done, ws + done, s0 + done, s1 + done,
+                                m0 + done, m1 + done, m2 + done, n - done);
+                }
+                for (int i = 0; i < n; i++) {
+                    m0[i] /= 25.0f;
+                    m1[i] /= 25.0f;
+                    m2[i] /= 25.0f;
+                }
+                /* how far the points are from their average: how flat it is here */
+                for (int j = 0; j < 25 && done < n; j++) {
+                    const int ty = oy + reach[j / 5], tx = bx + done + reach[j % 5];
+                    const float *const t0 = ROW(ty, 0) + tx, *const t1 = ROW(ty, 1) + tx, *const t2 = ROW(ty, 2) + tx;
+
+                    rgbw_spread(t0, t1, t2, m0 + done, m1 + done, m2 + done,
+                                d0 + done, d1 + done, d2 + done, n - done);
+                }
+                /* the luma, blurred */
+                done = 0;
+#if BRAW_AVX2
+                if (avx2) {
+                    const float *t[5];
+
+                    for (int j = 0; j < 5; j++)
+                        t[j] = ROW(oy + j - 2, 0) + bx;
+                    done = rgbw_blur_avx2(t, blur, low, n);
+                }
+#endif
+                for (int dy = -2; dy <= 2 && done < n; dy++) {
+                    for (int dx = -2; dx <= 2; dx++) {
+                        rgbw_blur(ROW(oy + dy, 0) + bx + done + dx, low + done, blur[dy + 2][dx + 2], n - done);
+                    }
+                }
+                for (int i = 0; i < n; i++) {
+                    /* the flatter, the more of the averaged chroma */
+                    float k = av_clipf(d0[i] * unit + d1[i] * unit + d2[i] * unit, 0.0f, 1.0f) * 1.2f;
+                    /* unsharp mask on the luma, held back in the shadows and near the top */
+                    const float level = c0[i] * unit;
+                    const float amount = sharp * av_clipf(level * sharp_lo, 0.0f, 1.0f) *
+                                         av_clipf(level * sharp_hi + sharp_hi_at, 0.0f, 1.0f);
+                    const float yv = c0[i] + amount * (c0[i] - low[i]);
+                    float cb, cr, v0, v1, v2;
+
+                    k  = 1.0f - av_clipf(k, 0.0f, 1.0f);
+                    cb = c1[i] + (s0[i] / ws[i] - c1[i]) * k;
+                    cr = c2[i] + (s1[i] / ws[i] - c2[i]) * k;
+                    v0 = yv + (cr * 1.5748f);
+                    v1 = yv + (cb * -0.1873f) + (cr * -0.4681f);
+                    v2 = yv + (cb * 1.8556f);
+                    r[i] = (v0 * v0) * (v0 < 0.0f ? -sq : sq) + black;
+                    g[i] = (v1 * v1) * (v1 < 0.0f ? -sq : sq) + black;
+                    b[i] = (v2 * v2) * (v2 < 0.0f ? -sq : sq) + black;
+                }
+                develop_chunk(col, r, g, b, n, frame, ox, oy, flt, avx2);
             }
-            develop_chunk(col, r, g, b, n, frame, ox, oy, flt);
         }
     }
 #undef ROW
@@ -1724,15 +1961,18 @@ BRAW_NO_JAM
 static int color_rows_rgbw_c(const BRAWColor *col, const BRAWPlanes *pl, AVFrame *frame,
                              int crop_x, int crop_y, int y0, int y1, int flt, BRAWScratch *sc)
 {
-    return color_rows_rgbw(col, pl, frame, crop_x, crop_y, y0, y1, flt, sc);
+    return color_rows_rgbw(col, pl, frame, crop_x, crop_y, y0, y1, flt, sc, 0);
 }
 
-#ifdef BRAW_AVX2
-BRAW_NO_JAM __attribute__((target("avx2")))
+#if BRAW_AVX2
+BRAW_NO_JAM TARGET_AVX2
 static int color_rows_rgbw_avx2(const BRAWColor *col, const BRAWPlanes *pl, AVFrame *frame,
                                 int crop_x, int crop_y, int y0, int y1, int flt, BRAWScratch *sc)
 {
-    return color_rows_rgbw(col, pl, frame, crop_x, crop_y, y0, y1, flt, sc);
+    const int ret = color_rows_rgbw(col, pl, frame, crop_x, crop_y, y0, y1, flt, sc, 1);
+
+    _mm_sfence();
+    return ret;
 }
 #endif
 
@@ -1740,18 +1980,18 @@ int ff_braw_color_rows(const BRAWColor *col, const BRAWPlanes *pl, AVFrame *fram
                        int crop_x, int crop_y, int y0, int y1, int flt, BRAWScratch *sc)
 {
     if (col->rgbw) {
-#ifdef BRAW_AVX2
+#if BRAW_AVX2
         if (av_get_cpu_flags() & AV_CPU_FLAG_AVX2)
             return color_rows_rgbw_avx2(col, pl, frame, crop_x, crop_y, y0, y1, flt, sc);
 #endif
         return color_rows_rgbw_c(col, pl, frame, crop_x, crop_y, y0, y1, flt, sc);
     }
-#ifdef BRAW_AVX2
+#if BRAW_AVX2
     if (av_get_cpu_flags() & AV_CPU_FLAG_AVX2) {
         color_rows_avx2(col, pl, frame, crop_x, crop_y, y0, y1, flt);
         return 0;
     }
 #endif
-    color_rows(col, pl, frame, crop_x, crop_y, y0, y1, flt);
+    color_rows(col, pl, frame, crop_x, crop_y, y0, y1, flt, 0);
     return 0;
 }

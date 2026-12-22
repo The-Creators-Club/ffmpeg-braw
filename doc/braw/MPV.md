@@ -122,6 +122,7 @@ clip (6048x4032, 30 fps), mpv 0.42-dev, window 960x640.
 | Exact seeks (8 across the clip) | Vulkan: 32 ms on average, 41 ms at most. Software: 93 ms, 136 ms |
 | Played at 3.33x (= 100 frames a second), video only | Vulkan, 12 threads: 100 shown, none dropped, in the clean runs. Software: 38 a second, cannot keep up |
 | Played at 4.8x (= 144 frames a second) | Vulkan, `display-resample`: 143.7 shown, none dropped |
+| Software decoding since then | about twice as fast (see the speed table in `README.md`); the software rows above are from before |
 | mpv's own rendering of a 6K frame | 0.8 ms (three passes), 0.1 ms with `profile=fast` |
 
 **Open: the 100 fps runs were not repeatable.** Some came out at 100 shown
@@ -147,7 +148,7 @@ eight exact seeks. Both write one small text file and quit.
 
 A 100 fps camera original (the test played a 30 fps clip fast). URSA Cine
 12K LF clips decode on the GPU as well (about 60 frames a second at
-8192x5360 with 8 threads or more; 12 in software), and an anamorphic clip
+8192x5360 with 8 threads or more; about 21 in software), and an anamorphic clip
 is shown unsqueezed (mpv follows the sample aspect ratio).
 
 If you replace a stock mpv with this build, keep its updater from running:

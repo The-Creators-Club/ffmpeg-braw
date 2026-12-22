@@ -51,6 +51,17 @@
 #include "mathops.h"
 #include "thread.h"
 
+/* The inner loops have a second version for AVX2, chosen at run time; the
+ * results are the same to the bit. BMI2 is for the bit reader's shifts. */
+#if ARCH_X86_64 && defined(__GNUC__)
+#include <immintrin.h>
+#include "libavutil/cpu.h"
+#define BRAW_AVX2 1
+#define TARGET_AVX2 __attribute__((target("avx2,bmi2")))
+#else
+#define BRAW_AVX2 0
+#endif
+
 #define BRAW_HEADER_SIZE 0x1200
 
 enum {
@@ -110,6 +121,13 @@ typedef struct BRAWContext {
     int noise_luma_draws, noise_chroma_draws;
     int noise_luma_amp[64];
     int noise_chroma_amp[32];
+    int avx2;                   ///< the processor has AVX2 and BMI2
+    int noise_avx2;             ///< noise_fill_avx2() can be used: the amplitudes fit 16 bits
+    DECLARE_ALIGNED(32, int16_t, noise_luma_amp16)[64];
+    DECLARE_ALIGNED(32, int16_t, noise_chroma_amp16)[32];
+    /* the byte tables as shuffles: for each 16 random bytes, where they go */
+    DECLARE_ALIGNED(32, uint8_t, noise_luma_shuf)[4][64];
+    DECLARE_ALIGNED(32, uint8_t, noise_chroma_shuf)[32];
 
     BRAWTile *tiles;
     unsigned tiles_size;
@@ -479,6 +497,86 @@ static av_always_inline void noise_fill(const BRAWContext *s, uint64_t prng[2],
     }
 }
 
+#if BRAW_AVX2
+static av_cold void noise_init_avx2(BRAWContext *s)
+{
+    s->noise_avx2 = s->avx2;
+    for (int i = 0; i < 64; i++) {
+        s->noise_avx2 &= s->noise_luma_amp[i] <= INT16_MAX;
+        s->noise_luma_amp16[i] = s->noise_luma_amp[i];
+        for (int k = 0; k < 4; k++)
+            s->noise_luma_shuf[k][i] = s->noise_luma_byte[i] >> 4 == k ? s->noise_luma_byte[i] & 15 : 0x80;
+    }
+    for (int i = 0; i < 32; i++) {
+        s->noise_avx2 &= s->noise_chroma_amp[i] <= INT16_MAX && s->noise_chroma_byte[i] < 16;
+        s->noise_chroma_amp16[i] = s->noise_chroma_amp[i];
+        s->noise_chroma_shuf[i]  = s->noise_chroma_byte[i];
+    }
+}
+
+/* noise_step[] of 32 random bytes */
+TARGET_AVX2
+static av_always_inline __m256i noise_steps(__m256i r)
+{
+    __m256i a = _mm256_and_si256(r, _mm256_set1_epi8(63));
+
+#define LESS(over, by) \
+    a = _mm256_sub_epi8(a, _mm256_and_si256(_mm256_cmpgt_epi8(a, _mm256_set1_epi8(over)), _mm256_set1_epi8(by)))
+    LESS(57, 57);
+    LESS(45, 45);
+    LESS(26, 27);
+#undef LESS
+    /* (where r is 0, a is as well) */
+    return _mm256_sign_epi8(a, r);
+}
+
+/* (step * amp + 0x4000) >> 15 is what vpmulhrsw does */
+#define NOISE_STORE(dst, steps, amp) do {                                                           \
+    const __m256i lo_ = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(steps));                        \
+    const __m256i hi_ = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(steps, 1));                   \
+    _mm256_store_si256((__m256i *)(dst),                                                            \
+                       _mm256_mulhrs_epi16(lo_, _mm256_load_si256((const __m256i *)(amp))));        \
+    _mm256_store_si256((__m256i *)((dst) + 16),                                                     \
+                       _mm256_mulhrs_epi16(hi_, _mm256_load_si256((const __m256i *)((amp) + 16)))); \
+} while (0)
+
+TARGET_AVX2
+static void noise_fill_avx2(const BRAWContext *s, uint64_t prng[2], int16_t blk[4][64])
+{
+    LOCAL_ALIGNED_32(uint8_t, rb, [64]);
+
+    /* fewer bytes than this are drawn for versions 1 and 2, and no table points past them */
+    _mm256_store_si256((__m256i *)rb,        _mm256_setzero_si256());
+    _mm256_store_si256((__m256i *)(rb + 32), _mm256_setzero_si256());
+    for (int b = 0; b < 2; b++) {
+        __m256i a0, a1, src[4];
+
+        prng_bytes(prng, rb, s->noise_luma_draws);
+        a0 = noise_steps(_mm256_load_si256((const __m256i *)rb));
+        a1 = noise_steps(_mm256_load_si256((const __m256i *)(rb + 32)));
+        src[0] = _mm256_permute2x128_si256(a0, a0, 0x00);
+        src[1] = _mm256_permute2x128_si256(a0, a0, 0x11);
+        src[2] = _mm256_permute2x128_si256(a1, a1, 0x00);
+        src[3] = _mm256_permute2x128_si256(a1, a1, 0x11);
+        for (int i = 0; i < 64; i += 32) {
+#define FROM(k) _mm256_shuffle_epi8(src[k], _mm256_load_si256((const __m256i *)(s->noise_luma_shuf[k] + i)))
+            const __m256i v = _mm256_or_si256(_mm256_or_si256(FROM(0), FROM(1)), _mm256_or_si256(FROM(2), FROM(3)));
+#undef FROM
+            NOISE_STORE(blk[b] + i, v, s->noise_luma_amp16 + i);
+        }
+    }
+    prng_bytes(prng, rb, s->noise_chroma_draws);
+    for (int b = 0; b < 2; b++) {
+        const __m128i r = _mm_loadu_si128((const __m128i *)(rb + b * s->noise_chroma_draws * 4));
+        const __m256i v = _mm256_shuffle_epi8(noise_steps(_mm256_broadcastsi128_si256(r)),
+                                              _mm256_load_si256((const __m256i *)s->noise_chroma_shuf));
+
+        NOISE_STORE(blk[2 + b], v, s->noise_chroma_amp16);
+    }
+}
+#undef NOISE_STORE
+#endif
+
 /*
  * The bit reader. A symbol is at most 30 bits (a code of 18 and a value of
  * 12), so one refill to 56 bits or more covers any of them, and the reader's
@@ -792,7 +890,223 @@ static void idct_chroma_half(int16_t *dst, ptrdiff_t stride, const int16_t *blk,
     }
 }
 
-static av_always_inline int decode_tile_rows(AVCodecContext *avctx, int n, int hw)
+#if BRAW_AVX2
+/* IDCT8() on vectors, in place */
+#define IDCT8V(v) do {                                                                      \
+    const __m256 a = SUB(v[5], v[3]), b = ADD(v[1], v[7]), c = SUB(v[1], v[7]);             \
+    const __m256 d = ADD(v[5], v[3]), e = SUB(v[2], v[6]), f = ADD(v[2], v[6]);             \
+    const __m256 g = SUB(b, d), h = ADD(b, d), i_ = ADD(a, c), j = MUL(e, C1);              \
+    const __m256 k = SUB(MUL(i_, C4), MUL(a, C3)), l = MUL(g, C1);                          \
+    const __m256 m = SUB(MUL(c, C2), MUL(i_, C4));                                          \
+    const __m256 n = ADD(v[0], v[4]), o_ = SUB(v[0], v[4]), p = SUB(j, f), q = SUB(k, h);   \
+    const __m256 r = SUB(l, q), s_ = ADD(n, f), t_ = ADD(o_, p), u = SUB(o_, p);            \
+    const __m256 w = SUB(n, f), z = SUB(_mm256_xor_ps(m, _mm256_set1_ps(-0.0f)), r);        \
+    v[0] = ADD(s_, h); v[1] = ADD(t_, q); v[2] = ADD(u, r); v[3] = ADD(w, z);               \
+    v[4] = SUB(w, z);  v[5] = SUB(u, r);  v[6] = SUB(t_, q); v[7] = SUB(s_, h);             \
+} while (0)
+#define ADD(a, b) _mm256_add_ps(a, b)
+#define SUB(a, b) _mm256_sub_ps(a, b)
+#define MUL(a, b) _mm256_mul_ps(a, _mm256_set1_ps(b))
+
+/* rows of coefficients as floats: eight of one block, or four each of two */
+#define ROW8(p) _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm_load_si128((const __m128i *)(p))))
+
+TARGET_AVX2
+static av_always_inline void transpose8(__m256 v[8])
+{
+    __m256 a[8], b[8];
+
+    for (int i = 0; i < 4; i++) {
+        a[2 * i]     = _mm256_unpacklo_ps(v[2 * i], v[2 * i + 1]);
+        a[2 * i + 1] = _mm256_unpackhi_ps(v[2 * i], v[2 * i + 1]);
+    }
+    for (int i = 0; i < 8; i += 4) {
+        b[i]     = _mm256_shuffle_ps(a[i],     a[i + 2], 0x44);
+        b[i + 1] = _mm256_shuffle_ps(a[i],     a[i + 2], 0xee);
+        b[i + 2] = _mm256_shuffle_ps(a[i + 1], a[i + 3], 0x44);
+        b[i + 3] = _mm256_shuffle_ps(a[i + 1], a[i + 3], 0xee);
+    }
+    for (int i = 0; i < 4; i++) {
+        v[i]     = _mm256_permute2f128_ps(b[i], b[i + 4], 0x20);
+        v[i + 4] = _mm256_permute2f128_ps(b[i], b[i + 4], 0x31);
+    }
+}
+
+/* Eight columns of 32-bit integers, each half of one of them four samples,
+ * to 16-bit rows: r[y] has row y in its low and row y + 4 in its high half. */
+TARGET_AVX2
+static av_always_inline void columns_to_rows(__m256i r[4], const __m256i c[8])
+{
+    /* (the values fit, so nothing is saturated) */
+    const __m256i p0 = _mm256_packs_epi32(c[0], c[4]), p1 = _mm256_packs_epi32(c[1], c[5]);
+    const __m256i p2 = _mm256_packs_epi32(c[2], c[6]), p3 = _mm256_packs_epi32(c[3], c[7]);
+    /* 0: columns 0 and 1 of the first four samples, then 4 and 5 */
+    const __m256i a0 = _mm256_unpacklo_epi16(p0, p1), a1 = _mm256_unpackhi_epi16(p0, p1);
+    const __m256i a2 = _mm256_unpacklo_epi16(p2, p3), a3 = _mm256_unpackhi_epi16(p2, p3);
+    const __m256i b0 = _mm256_unpacklo_epi32(a0, a2), b1 = _mm256_unpackhi_epi32(a0, a2);
+    const __m256i b2 = _mm256_unpacklo_epi32(a1, a3), b3 = _mm256_unpackhi_epi32(a1, a3);
+
+    r[0] = _mm256_unpacklo_epi64(b0, b2);
+    r[1] = _mm256_unpackhi_epi64(b0, b2);
+    r[2] = _mm256_unpacklo_epi64(b1, b3);
+    r[3] = _mm256_unpackhi_epi64(b1, b3);
+}
+
+TARGET_AVX2
+static void idct_luma_avx2(uint16_t *dst, ptrdiff_t stride, const int16_t *blk,
+                           const BRAWScale *sc)
+{
+    const __m256 half = _mm256_set1_ps(2048.5f), zero = _mm256_setzero_ps(), top = _mm256_set1_ps(4095.0f);
+    __m256 v[8];
+    __m256i c[8], r[4];
+
+    for (int i = 0; i < 8; i++)
+        v[i] = MUL(ROW8(blk + 8 * i), sc->luma_v[i]);
+    IDCT8V(v);
+    transpose8(v);
+    for (int i = 0; i < 8; i++)
+        v[i] = MUL(v[i], sc->luma_h[i]);
+    IDCT8V(v);
+    for (int i = 0; i < 8; i++)
+        c[i] = _mm256_cvttps_epi32(_mm256_min_ps(_mm256_max_ps(ADD(v[i], half), zero), top));
+    columns_to_rows(r, c);
+    for (int y = 0; y < 4; y++) {
+        _mm_storeu_si128((__m128i *)(dst + y * stride),       _mm256_castsi256_si128(r[y]));
+        _mm_storeu_si128((__m128i *)(dst + (y + 4) * stride), _mm256_extracti128_si256(r[y], 1));
+    }
+}
+
+/* both chroma blocks of a macroblock */
+TARGET_AVX2
+static void idct_chroma_avx2(int16_t *dst0, int16_t *dst1, ptrdiff_t stride,
+                             const int16_t *blk0, const int16_t *blk1,
+                             const BRAWScale *sc)
+{
+    /* Rounding to the nearest, halves away from zero, is adding the largest
+     * float below a half and cutting the fraction off. */
+    const __m256 sign = _mm256_set1_ps(-0.0f), below_half = _mm256_set1_ps(0x1.fffffep-2f);
+    const __m256 lo = _mm256_set1_ps(-2048.0f), hi = _mm256_set1_ps(2047.0f);
+    __m256 v[8], t[2][4];
+    __m256i c[8], r[4];
+
+    for (int n = 0; n < 2; n++) {
+        const int16_t *const blk = n ? blk1 : blk0;
+        const __m256 v0 = MUL(ROW8(blk),      sc->chroma_v[0]), v1 = MUL(ROW8(blk +  8), sc->chroma_v[1]);
+        const __m256 v2 = MUL(ROW8(blk + 16), sc->chroma_v[2]), v3 = MUL(ROW8(blk + 24), sc->chroma_v[3]);
+        const __m256 a = ADD(v0, v2), b = SUB(v0, v2), s = ADD(v1, v3), d = SUB(v1, v3);
+        const __m256 e = MUL(d, 0.707106781186548f), g = ADD(s, e);
+
+        t[n][0] = ADD(a, g);
+        t[n][1] = ADD(b, e);
+        t[n][2] = SUB(b, e);
+        t[n][3] = SUB(a, g);
+    }
+    for (int i = 0; i < 4; i++) {
+        v[i]     = t[0][i];
+        v[i + 4] = t[1][i];
+    }
+    transpose8(v);
+    for (int i = 0; i < 8; i++)
+        v[i] = MUL(v[i], sc->chroma_h[i]);
+    IDCT8V(v);
+    for (int i = 0; i < 8; i++) {
+        const __m256 x = _mm256_min_ps(_mm256_max_ps(v[i], lo), hi);
+        c[i] = _mm256_cvttps_epi32(ADD(x, _mm256_or_ps(_mm256_and_ps(x, sign), below_half)));
+    }
+    columns_to_rows(r, c);
+    for (int y = 0; y < 4; y++) {
+        _mm_storeu_si128((__m128i *)(dst0 + y * stride), _mm256_castsi256_si128(r[y]));
+        _mm_storeu_si128((__m128i *)(dst1 + y * stride), _mm256_extracti128_si256(r[y], 1));
+    }
+}
+#undef ADD
+#undef SUB
+#undef MUL
+#undef ROW8
+
+/* a[0] * f[0] + ... + a[3] * f[3], added in that order */
+#define SUM4(P, a, f) P##_add_ps(P##_add_ps(P##_add_ps(P##_mul_ps((a)[0], P##_set1_ps((f)[0])),   \
+                                                       P##_mul_ps((a)[1], P##_set1_ps((f)[1]))),  \
+                                            P##_mul_ps((a)[2], P##_set1_ps((f)[2]))),             \
+                                 P##_mul_ps((a)[3], P##_set1_ps((f)[3])))
+
+/* idct_luma_half() of both luma blocks of a macroblock, one in each half of the vectors */
+TARGET_AVX2
+static void idct_luma_half_avx2(uint16_t *dst, ptrdiff_t stride, const int16_t *blk0, const int16_t *blk1,
+                                const BRAWScale *sc)
+{
+    const __m256 half = _mm256_set1_ps(2048.5f), zero = _mm256_setzero_ps(), top = _mm256_set1_ps(4095.0f);
+    __m256 a[4], t[4], l0, l1, h0, h1;
+    __m256i c[4], p, q, lo, hi;
+
+    for (int k = 0; k < 4; k++)
+        a[k] = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(
+                   _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *)(blk0 + 8 * k)),
+                                      _mm_loadl_epi64((const __m128i *)(blk1 + 8 * k)))));
+    for (int y = 0; y < 4; y++)
+        t[y] = SUM4(_mm256, a, sc->half_lv[y]);
+    l0   = _mm256_unpacklo_ps(t[0], t[1]);
+    h0   = _mm256_unpackhi_ps(t[0], t[1]);
+    l1   = _mm256_unpacklo_ps(t[2], t[3]);
+    h1   = _mm256_unpackhi_ps(t[2], t[3]);
+    a[0] = _mm256_shuffle_ps(l0, l1, 0x44);
+    a[1] = _mm256_shuffle_ps(l0, l1, 0xee);
+    a[2] = _mm256_shuffle_ps(h0, h1, 0x44);
+    a[3] = _mm256_shuffle_ps(h0, h1, 0xee);
+    for (int x = 0; x < 4; x++) {
+        const __m256 o = _mm256_add_ps(SUM4(_mm256, a, sc->half_lh[x]), half);
+        c[x] = _mm256_cvttps_epi32(_mm256_min_ps(_mm256_max_ps(o, zero), top));
+    }
+    /* columns of four to rows, within each half */
+    p  = _mm256_packs_epi32(c[0], c[2]);
+    q  = _mm256_packs_epi32(c[1], c[3]);
+    lo = _mm256_unpacklo_epi16(p, q);       /* columns 0 and 1 of rows 0 to 3 */
+    hi = _mm256_unpackhi_epi16(p, q);       /* columns 2 and 3 */
+    p  = _mm256_permute4x64_epi64(_mm256_unpacklo_epi32(lo, hi), 0xd8);     /* rows 0 and 1 */
+    q  = _mm256_permute4x64_epi64(_mm256_unpackhi_epi32(lo, hi), 0xd8);     /* rows 2 and 3 */
+    _mm_storeu_si128((__m128i *)dst,                _mm256_castsi256_si128(p));
+    _mm_storeu_si128((__m128i *)(dst + stride),     _mm256_extracti128_si256(p, 1));
+    _mm_storeu_si128((__m128i *)(dst + 2 * stride), _mm256_castsi256_si128(q));
+    _mm_storeu_si128((__m128i *)(dst + 3 * stride), _mm256_extracti128_si256(q, 1));
+}
+
+/* idct_chroma_half() of both chroma blocks */
+TARGET_AVX2
+static void idct_chroma_half_avx2(int16_t *dst0, int16_t *dst1, ptrdiff_t stride,
+                                  const int16_t *blk0, const int16_t *blk1, const BRAWScale *sc)
+{
+    const __m128 sign = _mm_set1_ps(-0.0f), below_half = _mm_set1_ps(0x1.fffffep-2f);   /* as in idct_chroma_avx2() */
+    __m128 t[4], o[4];
+    __m128i r0, r1;
+
+#define ROW4(p) _mm_cvtepi32_ps(_mm_cvtepi16_epi32(_mm_loadl_epi64((const __m128i *)(p))))
+    for (int n = 0; n < 2; n++) {
+        const int16_t *const blk = n ? blk1 : blk0;
+        const __m128 a = ROW4(blk), b = ROW4(blk + 8);
+
+        for (int y = 0; y < 2; y++)
+            t[2 * n + y] = _mm_add_ps(_mm_mul_ps(a, _mm_set1_ps(sc->half_cv[y][0])),
+                                      _mm_mul_ps(b, _mm_set1_ps(sc->half_cv[y][1])));
+    }
+#undef ROW4
+    _MM_TRANSPOSE4_PS(t[0], t[1], t[2], t[3]);
+    for (int x = 0; x < 4; x++) {
+        const __m128 v = _mm_min_ps(_mm_max_ps(SUM4(_mm, t, sc->half_ch[x]), _mm_set1_ps(-2048.0f)),
+                                    _mm_set1_ps(2047.0f));
+        o[x] = _mm_add_ps(v, _mm_or_ps(_mm_and_ps(v, sign), below_half));
+    }
+    _MM_TRANSPOSE4_PS(o[0], o[1], o[2], o[3]);
+    r0 = _mm_packs_epi32(_mm_cvttps_epi32(o[0]), _mm_cvttps_epi32(o[1]));
+    r1 = _mm_packs_epi32(_mm_cvttps_epi32(o[2]), _mm_cvttps_epi32(o[3]));
+    _mm_storel_epi64((__m128i *)dst0,            r0);
+    _mm_storel_epi64((__m128i *)(dst0 + stride), _mm_unpackhi_epi64(r0, r0));
+    _mm_storel_epi64((__m128i *)dst1,            r1);
+    _mm_storel_epi64((__m128i *)(dst1 + stride), _mm_unpackhi_epi64(r1, r1));
+}
+#undef SUM4
+#endif
+
+static av_always_inline int decode_tile_rows(AVCodecContext *avctx, int n, int hw, int avx2)
 {
     BRAWContext *s = avctx->priv_data;
     const BRAWTile *tile = &s->tiles[n];
@@ -875,6 +1189,11 @@ static av_always_inline int decode_tile_rows(AVCodecContext *avctx, int n, int h
                 continue;
             }
 
+#if BRAW_AVX2
+            if (avx2 && s->noise && s->noise_avx2)
+                noise_fill_avx2(s, prng, blk);
+            else
+#endif
             if (s->noise)
                 noise_fill(s, prng, blk);
             else
@@ -890,11 +1209,23 @@ static av_always_inline int decode_tile_rows(AVCodecContext *avctx, int n, int h
                 ret = AVERROR_INVALIDDATA;
                 goto fail;
             }
+#if BRAW_AVX2
+            if (avx2 && s->lowres) {
+                idct_luma_half_avx2(y + mx * 8, ys, blk[0], blk[1], &s->sh.scale);
+                idct_chroma_half_avx2(c0 + mx * 4, c1 + mx * 4, cs, blk[2], blk[3], &s->sh.scale);
+            } else
+#endif
             if (s->lowres) {
                 idct_luma_half(y + mx * 8,     ys, blk[0], &s->sh.scale);
                 idct_luma_half(y + mx * 8 + 4, ys, blk[1], &s->sh.scale);
                 idct_chroma_half(c0 + mx * 4, cs, blk[2], &s->sh.scale);
                 idct_chroma_half(c1 + mx * 4, cs, blk[3], &s->sh.scale);
+#if BRAW_AVX2
+            } else if (avx2) {
+                idct_luma_avx2(y + mx * 16,     ys, blk[0], &s->sh.scale);
+                idct_luma_avx2(y + mx * 16 + 8, ys, blk[1], &s->sh.scale);
+                idct_chroma_avx2(c0 + mx * 8, c1 + mx * 8, cs, blk[2], blk[3], &s->sh.scale);
+#endif
             } else {
                 idct_luma(y + mx * 16,     ys, blk[0], &s->sh.scale);
                 idct_luma(y + mx * 16 + 8, ys, blk[1], &s->sh.scale);
@@ -936,15 +1267,50 @@ fail:
     return ret;
 }
 
+#if BRAW_AVX2
+TARGET_AVX2
+static int decode_tile_avx2(AVCodecContext *avctx, int n)
+{
+    return decode_tile_rows(avctx, n, 0, 1);
+}
+
+TARGET_AVX2
+static int decode_tile_hw_avx2(AVCodecContext *avctx, int n)
+{
+    return decode_tile_rows(avctx, n, 1, 1);
+}
+#endif
+
 static int decode_tile(AVCodecContext *avctx, void *arg, int jobnr, int threadnr)
 {
-    return decode_tile_rows(avctx, jobnr, 0);
+#if BRAW_AVX2
+    if (((const BRAWContext *)avctx->priv_data)->avx2)
+        return decode_tile_avx2(avctx, jobnr);
+#endif
+    return decode_tile_rows(avctx, jobnr, 0, 0);
 }
 
 static int decode_tile_hw(AVCodecContext *avctx, void *arg, int jobnr, int threadnr)
 {
-    return decode_tile_rows(avctx, jobnr, 1);
+#if BRAW_AVX2
+    if (((const BRAWContext *)avctx->priv_data)->avx2)
+        return decode_tile_hw_avx2(avctx, jobnr);
+#endif
+    return decode_tile_rows(avctx, jobnr, 1, 0);
 }
+
+#if BRAW_AVX2
+/* Two samples on each side of an edge, a b | c d, eight times; b and c are
+ * filtered. The weights add up to 16 at most (see parse_frame_header()) and
+ * samples have 12 bits, so the sums fit 16 bits. SSE2, which x86-64 always has. */
+static av_always_inline void smooth_edge(__m128i a, __m128i *b, __m128i *c, __m128i d, __m128i wx, __m128i wy)
+{
+    const __m128i b0 = *b, c0 = *c;
+
+    *b = _mm_srli_epi16(_mm_add_epi16(_mm_mullo_epi16(_mm_add_epi16(a, c0), wx), _mm_mullo_epi16(b0, wy)), 4);
+    *c = _mm_srli_epi16(_mm_add_epi16(_mm_mullo_epi16(_mm_add_epi16(b0, d), wx), _mm_mullo_epi16(c0, wy)), 4);
+}
+#endif
 
 /*
  * Smoothing of block edges. Each macroblock carries four 2-bit strengths
@@ -966,11 +1332,24 @@ static int deblock_h_edges(AVCodecContext *avctx, void *arg, int jobnr, int thre
 
             if (!wx && wy == 16)
                 continue;
+#if BRAW_AVX2
+            {
+                __m128i b = _mm_loadu_si128((const __m128i *)p);
+                __m128i c = _mm_loadu_si128((const __m128i *)(p + stride));
+
+                smooth_edge(_mm_loadu_si128((const __m128i *)(p - stride)), &b, &c,
+                            _mm_loadu_si128((const __m128i *)(p + 2 * stride)),
+                            _mm_set1_epi16(wx), _mm_set1_epi16(wy));
+                _mm_storeu_si128((__m128i *)p, b);
+                _mm_storeu_si128((__m128i *)(p + stride), c);
+            }
+#else
             for (int x = 0; x < 8; x++) {
                 const int a = p[x - stride], b = p[x], c = p[x + stride], d = p[x + 2 * stride];
                 p[x]          = ((a + c) * wx + b * wy) >> 4;
                 p[x + stride] = ((b + d) * wx + c * wy) >> 4;
             }
+#endif
         }
     }
     return 0;
@@ -991,11 +1370,35 @@ static int deblock_v_edges(AVCodecContext *avctx, void *arg, int jobnr, int thre
 
             if (!wx && wy == 16)
                 continue;
+#if BRAW_AVX2
+            {
+#define PAIR(y) _mm_unpacklo_epi16(_mm_loadl_epi64((const __m128i *)(p + (y) * stride)), \
+                                   _mm_loadl_epi64((const __m128i *)(p + ((y) + 2) * stride)))
+                /* columns a b c d of rows 0 2, 1 3, 4 6, 5 7, and so on to whole columns */
+                const __m128i r02 = PAIR(0), r13 = PAIR(1), r46 = PAIR(4), r57 = PAIR(5);
+#undef PAIR
+                const __m128i ab0 = _mm_unpacklo_epi16(r02, r13), cd0 = _mm_unpackhi_epi16(r02, r13);
+                const __m128i ab1 = _mm_unpacklo_epi16(r46, r57), cd1 = _mm_unpackhi_epi16(r46, r57);
+                __m128i b = _mm_unpackhi_epi64(ab0, ab1), c = _mm_unpacklo_epi64(cd0, cd1), lo, hi;
+
+                smooth_edge(_mm_unpacklo_epi64(ab0, ab1), &b, &c, _mm_unpackhi_epi64(cd0, cd1),
+                            _mm_set1_epi16(wx), _mm_set1_epi16(wy));
+                lo = _mm_unpacklo_epi16(b, c);
+                hi = _mm_unpackhi_epi16(b, c);
+                for (int y = 0; y < 4; y++) {
+                    AV_WN32(p + 1 + y * stride,       _mm_cvtsi128_si32(lo));
+                    AV_WN32(p + 1 + (y + 4) * stride, _mm_cvtsi128_si32(hi));
+                    lo = _mm_srli_si128(lo, 4);
+                    hi = _mm_srli_si128(hi, 4);
+                }
+            }
+#else
             for (int y = 0; y < 8; y++, p += stride) {
                 const int a = p[0], b = p[1], c = p[2], d = p[3];
                 p[1] = ((a + c) * wx + b * wy) >> 4;
                 p[2] = ((b + d) * wx + c * wy) >> 4;
             }
+#endif
         }
     }
     return 0;
@@ -1212,6 +1615,10 @@ static int parse_frame_header(AVCodecContext *avctx, const uint8_t *buf, int siz
     amp = (int)(AV_RB16(buf + 0x1e) * 0.00390625f * 172.10084533691406f);
     for (int i = 0; i < 32; i++)
         s->noise_chroma_amp[i] = 16 * amp * (table_mode ? noise_chroma_mul_v3 : noise_chroma_mul_v1)[i];
+
+#if BRAW_AVX2
+    noise_init_avx2(s);
+#endif
 
     /* Half size: a luma block's lowest 4x4 frequencies are scan positions
      * 0..15 and a chroma block's lowest 4x2 positions 0..7, and with four
@@ -1554,6 +1961,10 @@ static av_cold int braw_decode_init(AVCodecContext *avctx)
         return AVERROR_UNKNOWN;
 
     atomic_init(&s->tile_error, 0);
+#if BRAW_AVX2
+    s->avx2 = (av_get_cpu_flags() & (AV_CPU_FLAG_AVX2 | AV_CPU_FLAG_BMI2)) ==
+              (AV_CPU_FLAG_AVX2 | AV_CPU_FLAG_BMI2);
+#endif
 
     ff_braw_parse_extradata(avctx, avctx->extradata, avctx->extradata_size, &s->clip);
     s->gamma = s->gamut = -1;
